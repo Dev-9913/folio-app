@@ -2,9 +2,7 @@ import axios from 'axios'
 import { PREVIEW, previewAdapter } from '../dev/preview'
 
 // Point to your backend — change IP for your local network or production URL
-const BASE_URL = __DEV__
-  ? 'http://192.168.0.183:3001/api'        // local dev
-  : 'https://folio-backend-rxi4.onrender.com/api'  // production
+const BASE_URL = __DEV__'if local else  // production
 
 // 70s: Render's free tier can take ~50s to wake from a cold start
 const client = axios.create({ baseURL: BASE_URL, timeout: 70000 })
