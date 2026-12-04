@@ -26,9 +26,9 @@ const LIBRARY = [
 const CATALOG = [
   ['jane-austen/pride-and-prejudice', 'Pride and Prejudice', 'Jane Austen', false],
   ['mary-shelley/frankenstein', 'Frankenstein', 'Mary Shelley', false],
-  ['herbert-george-wells/the-island-of-doctor-moreau', 'The Island of Doctor Moreau', 'H. G. Wells', true],
-  ['edmund-burke/reflections-on-the-revolution-in-france', 'Reflections on the Revolution in France', 'Edmund Burke', false],
-  ['thomas-mann/short-fiction', 'Short Fiction', 'Thomas Mann', false],
+  ['h-g-wells/the-island-of-doctor-moreau', 'The Island of Doctor Moreau', 'H. G. Wells', true],
+  ['robert-louis-stevenson/treasure-island', 'Treasure Island', 'Robert Louis Stevenson', false],
+  ['edgar-allan-poe/short-fiction', 'Short Fiction', 'Edgar Allan Poe', false],
   ['bram-stoker/dracula', 'Dracula', 'Bram Stoker', true],
   ['h-g-wells/the-time-machine', 'The Time Machine', 'H. G. Wells', false],
   ['arthur-conan-doyle/a-study-in-scarlet', 'A Study in Scarlet', 'Arthur Conan Doyle', false],
@@ -62,7 +62,7 @@ const routes = [
     { id: 'h2', cfi: 'y', text: 'Life, although it may only be an accumulation of anguish, is dear to me, and I will defend it.' },
   ]],
   [/^\/shelves$/, () => [{ id: 's1', name: 'Gothic Nights', bookIds: ['pv_frank', 'pv_dracula'] }]],
-  [/^\/users\/me$/, () => ({ name: 'Devesh Pandit', email: 'reader@example.com' })],
+  [/^\/users\/me$/, () => ({ name: 'Alex Reader', email: 'alex@example.com' })],
   [/^\/highlights\/count$/, () => ({ count: 2 })],
   [/^\/store\/catalog\/status$/, () => ({ seeded: true, bookCount: 1541 })],
   [/^\/store\/subjects$/, () => SUBJECTS.map((name) => ({ name }))],
@@ -81,8 +81,8 @@ const routes = [
     { id: 'c2', title: 'Themes so far', last_message: 'What are the major themes?', createdAt: ago(30) },
   ]],
   [/^\/chats\/[^/]+\/messages$/, () => [
-    { id: 'm1', role: 'user', content: 'What does “driver” mean here?', createdAt: ago(2) },
-    { id: 'm2', role: 'assistant', content: 'In this context, “driver” refers to a person who drives a horse-drawn vehicle, typically a coach, cart, or wagon. At the time of the novel (rural Australia), a driver was the station hand who drove the horse team for transporting people or goods.', createdAt: ago(2) },
+    { id: 'm1', role: 'user', content: 'Why does Victor run from the creature the moment it wakes?', createdAt: ago(2) },
+    { id: 'm2', role: 'assistant', content: 'Up to this point Victor has seen only the idea of his creation, never the living result. When the creature opens its eyes, the beauty he imagined turns to horror and disgust, and he flees rather than face what he has made. That first rejection, not the act of creation itself, is the wound the rest of the novel keeps returning to.', createdAt: ago(2) },
   ]],
 ]
 
