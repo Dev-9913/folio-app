@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { File, Directory, Paths } from "expo-file-system";
-import * as FileSystemLegacy from "expo-file-system/legacy";
+import { File, Paths } from "expo-file-system";
+import * as DocumentPicker from "expo-document-picker";
 import {
   getAllBooks,
   saveBook,
@@ -9,6 +9,10 @@ import {
   hashEpubFile,
   randomCoverColor,
   updateBookMeta,
+  downloadEpubFromUrl,
+  deleteBook as deleteLocalBook,
+  removeEpubFile,
+  seEpubUrl,
 } from "../utils/bookStore";
 import * as api from "../services/api";
 import { useUIStore } from "../stores/uiStore";
@@ -45,7 +49,11 @@ export function useLibrary() {
         // Offline or network error — use local library only
       }
 
-      // Add cloud books not in local storage as metadata-only stubs
+      // Add cloud books not in local storage as metadata-only stubs.
+      // seSlug lets a Store book re-download from Standard Ebooks even when
+      // no cloud copy was uploaded.
+      const localById = new Map(local.map((b) => [b.id, b]));
+      const slugsToPush = [];
       for (const b of cloudBooks) {
         if (!localIds.has(b.id)) {
           await saveBook({
@@ -53,32 +61,50 @@ export function useLibrary() {
             title: b.title || "Unknown Title",
             author: b.author || "Unknown Author",
             coverColor: randomCoverColor(),
-            coverUri: null,
+            coverUri: b.coverUrl ?? null,
             addedAt: b.createdAt ?? new Date().toISOString(),
             cloudSynced: b.cloudSynced ?? false,
+            seSlug: b.seSlug ?? undefined,
             epubReady: false, // ← marks this as metadata-only, no local EPUB
           });
           localIds.add(b.id);
+          continue;
         }
+        const mine = localById.get(b.id);
+        if (b.seSlug && !mine.seSlug) {
+          // Stub saved before the server knew the slug — backfill it locally
+          await updateBookMeta(b.id, { seSlug: b.seSlug, coverUri: mine.coverUri ?? b.coverUrl ?? null });
+        } else if (mine.seSlug && !b.seSlug) {
+          // Store book registered before the server stored slugs — push it up
+          slugsToPush.push(mine);
+        }
+      }
+      if (slugsToPush.length) {
+        // One at a time, in the background; stops once the server has them all
+        (async () => {
+          for (const m of slugsToPush) {
+            await api.registerBook(m.id, { title: m.title, author: m.author, seSlug: m.seSlug }).catch(() => {});
+          }
+        })();
       }
 
       // Re-read after metadata sync
       const all = await getAllBooks();
 
-      // Attach progress data and mark which books have local EPUBs
-      const withProgress = await Promise.all(
-        all.map(async (b) => {
-          const prog = await api.getProgress(b.id).catch(() => null);
-          return {
-            ...b,
-            progress: parseFloat(prog?.percentage ?? 0),
-            cfi: prog?.cfi ?? null,
-            lastRead: prog?.updatedAt ?? prog?.updated_at ?? null,
-            lastReadAt: prog?.updatedAt ?? prog?.updated_at ?? b.lastReadAt ?? null,
-            epubReady: b.epubReady !== false ? epubExists(b.id) : false,
-          };
-        }),
-      );
+      // GET /books already carries each book's progress — use it instead of
+      // one /progress request per book (that burst hit the API rate limit).
+      const cloudById = new Map(cloudBooks.map((b) => [b.id, b]));
+      const withProgress = all.map((b) => {
+        const c = cloudById.get(b.id);
+        return {
+          ...b,
+          progress: parseFloat(c?.percentage ?? 0),
+          cfi: c?.cfi ?? null,
+          lastRead: c?.last_read ?? null,
+          lastReadAt: c?.lastReadAt ?? c?.last_read ?? b.lastReadAt ?? null,
+          epubReady: b.epubReady !== false ? epubExists(b.id) : false,
+        };
+      });
 
       // Sort by lastReadAt from cloud (authoritative cross-device order),
       // fall back to local lastRead, then addedAt for unread books
@@ -110,26 +136,18 @@ export function useOpenBook() {
       // Already have it locally — open immediately
       if (epubExists(book.id)) return { bookId: book.id, ready: true };
 
-      // Not local — try to download from Supabase Storage
-      if (!book.cloudSynced) {
-        throw new Error("EPUB not available — please upload this book again.");
+      // Store books come straight back from Standard Ebooks
+      if (book.seSlug) {
+        await downloadEpubFromUrl(book.id, seEpubUrl(book.seSlug));
+      } else {
+        // Imported books — from the user's cloud copy, if there is one
+        if (!book.cloudSynced) {
+          throw new Error("EPUB not available — please upload this book again.");
+        }
+        const { url } = await api.getDownloadUrl(book.id);
+        if (!url) throw new Error("Could not get download URL.");
+        await downloadEpubFromUrl(book.id, url);
       }
-
-      const { url } = await api.getDownloadUrl(book.id);
-      if (!url) throw new Error("Could not get download URL.");
-
-      const booksDir = FileSystemLegacy.documentDirectory + "books/";
-      const dirInfo = await FileSystemLegacy.getInfoAsync(booksDir);
-      if (!dirInfo.exists) {
-        await FileSystemLegacy.makeDirectoryAsync(booksDir, {
-          intermediates: true,
-        });
-      }
-
-      const destUri = booksDir + book.id + ".epub";
-      const dl = await FileSystemLegacy.downloadAsync(url, destUri);
-      if (dl.status !== 200)
-        throw new Error(`Download failed: HTTP ${dl.status}`);
 
       // Mark as ready in AsyncStorage
       await updateBookMeta(book.id, { epubReady: true });
@@ -172,10 +190,14 @@ export function useUploadBook() {
   const addToast = useUIStore((s) => s.addToast);
 
   return useMutation({
+    mutationKey: ["uploadBook"], // lets other screens show "Adding book…"
     mutationFn: async (asset) => {
-      const id = await hashEpubFile(asset.uri);
+      const { id, legacyId } = await hashEpubFile(asset.uri);
 
       const existing = await getAllBooks();
+      // Same file uploaded before the per-user ID change → keep the old entry
+      if (existing.find((b) => b.id === legacyId)) return legacyId;
+
       if (!existing.find((b) => b.id === id)) {
         // saveEpub now handles "destination already exists" gracefully
         await saveEpub(id, asset.uri);
@@ -227,6 +249,27 @@ export function useUploadBook() {
       addToast("Failed to add book — please try again", "error");
     },
   });
+}
+
+// ── useAddBookFromDevice ──────────────────────────────────────────────────────
+// Opens the system file picker for an EPUB and imports it. Shared by the
+// centre "+" tab button and the empty-library call to action.
+export function useAddBookFromDevice() {
+  const upload = useUploadBook();
+  const addToast = useUIStore((s) => s.addToast);
+  const pick = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: "application/epub+zip",
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled) return;
+      upload.mutate(result.assets[0]);
+    } catch {
+      addToast("Could not open the file picker", "error");
+    }
+  };
+  return { pick, isPending: upload.isPending };
 }
 
 // ── useSaveProgress ───────────────────────────────────────────────────────────
@@ -299,3 +342,52 @@ export function useDeleteHighlight(bookId) {
     onError: (_e, _v, ctx) => qc.setQueryData(bookKeys.highlights(bookId), ctx.prev),
   });
 }
+// ── useDeleteBook ─────────────────────────────────────────────────────────────
+// Removes the book from the account (server row + cloud EPUB) and from this
+// device. The server delete must succeed first — otherwise the next library
+// sync would bring the book straight back.
+export function useDeleteBook() {
+  const qc = useQueryClient();
+  const addToast = useUIStore((s) => s.addToast);
+  return useMutation({
+    mutationFn: async (book) => {
+      try {
+        await api.deleteBook(book.id);
+      } catch (err) {
+        // Never registered on the server (e.g. imported offline) — fine
+        if (err?.error !== "Book not found") throw err;
+      }
+      await deleteLocalBook(book.id);
+      return book;
+    },
+    onSuccess: (book) => {
+      qc.setQueryData(bookKeys.library(), (old) => old?.filter((b) => b.id !== book.id));
+      qc.removeQueries({ queryKey: ["books", book.id] });
+      qc.invalidateQueries({ queryKey: ["shelves"] });
+      qc.invalidateQueries({ queryKey: ["profile"] });
+      addToast(`Removed “${book.title}”`, "success");
+    },
+    onError: (err) => {
+      addToast(err?.error || err?.message || "Couldn’t remove the book — check your connection.", "error");
+    },
+  });
+}
+
+// ── useRemoveDownload ─────────────────────────────────────────────────────────
+// "Remove download" (Play Books / Kindle style): frees space on this phone but
+// keeps the book, its progress and highlights; tapping it downloads it again.
+export function useRemoveDownload() {
+  const qc = useQueryClient();
+  const addToast = useUIStore((s) => s.addToast);
+  return useMutation({
+    mutationFn: async (book) => { await removeEpubFile(book.id); return book; },
+    onSuccess: (book) => {
+      qc.setQueryData(bookKeys.library(), (old) =>
+        old?.map((b) => (b.id === book.id ? { ...b, epubReady: false } : b)));
+      addToast("Download removed — tap the book to get it back", "success");
+    },
+  });
+}
+
+// A book can be fetched again later (so its file is safe to remove)
+export const canRedownload = (book) => !!(book?.seSlug || book?.cloudSynced);

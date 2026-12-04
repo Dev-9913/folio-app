@@ -2,7 +2,7 @@
   "expo": {
     "name": "Folio",
     "scheme": "folio",
-    "slug": "folio",
+    "slug": "folio-reader",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -11,21 +11,21 @@
     "splash": {
       "image": "./assets/splash.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0F0E0C"
+      "backgroundColor": "#0D0D0E"
     },
     "assetBundlePatterns": [
       "**/*"
     ],
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.folio.app"
+      "bundleIdentifier": "com.dev9913.folio"
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#0F0E0C"
+        "backgroundColor": "#0D0D0E"
       },
-      "package": "com.folio.app"
+      "package": "com.dev9913.folio"
     },
     "plugins": [
       [
@@ -34,7 +34,14 @@
           "iCloudContainerEnvironment": "Production"
         }
       ],
-      "expo-asset"
-    ]
+      "expo-asset",
+      "expo-font"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "b7a95f4c-f4cf-42f7-a699-fec25856a8ba"
+      }
+    },
+    "owner": "dev-9913s-team"
   }
 }

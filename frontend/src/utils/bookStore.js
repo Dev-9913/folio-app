@@ -32,6 +32,8 @@ function ensureDir(dir) {
 }
 
 // ── File existence check (sync) ───────────────────────────────────────────────
+export function epubUri(bookId) { return epubFile(bookId).uri }
+
 export function epubExists(bookId) {
   try { return epubFile(bookId).exists } catch { return false }
 }
@@ -60,6 +62,18 @@ export async function deleteBook(bookId) {
   try { epubFile(bookId).delete()  } catch {}
   try { coverFile(bookId).delete() } catch {}
   try { await AsyncStorage.removeItem(`folio_locs_${bookId}`) } catch {}
+}
+
+// Free up space: delete only the EPUB file. The book stays in the library
+// (progress, highlights, shelves untouched) and re-downloads on next open.
+export async function removeEpubFile(bookId) {
+  try { epubFile(bookId).delete() } catch {}
+  try { await AsyncStorage.removeItem(`folio_locs_${bookId}`) } catch {}
+}
+
+// Standard Ebooks download URL for a catalog slug ("author/title[/translator]")
+export function seEpubUrl(slug) {
+  return `https://standardebooks.org/ebooks/${slug}/downloads/${slug.split('/').join('_')}.epub`
 }
 
 export async function clearAllBooks() {
@@ -120,18 +134,50 @@ export function getCoverPath(bookId) {
   return coverFile(bookId).uri
 }
 
-// ── Hash ──────────────────────────────────────────────────────────────────────
+// ── Book IDs ──────────────────────────────────────────────────────────────────
+// books.id is a GLOBAL primary key in Postgres (VarChar 16). IDs must therefore
+// be unique per user: two users with the same EPUB or the same store book must
+// get different IDs, otherwise the second user's register/progress/highlights
+// are rejected. Every ID is sha256(clerkId + ':' + seed), first 16 hex chars.
+// Same user + same seed → same ID on every device, so cross-device sync holds.
+async function sha16(input) {
+  const hash = await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, input)
+  return hash.slice(0, 16)
+}
+
+function requireUserId() {
+  if (!_userId) throw new Error('Not signed in — cannot create a book ID')
+  return _userId
+}
+
+// Store (Standard Ebooks) book → ID from the full slug, so two books by the
+// same author can never collide (the old truncated-slug IDs did).
+export async function storeBookId(slug) {
+  return sha16(`${requireUserId()}:store:${slug}`)
+}
+
+// Uploaded EPUB → ID from the first ~64KB of the file.
+// Returns { id, legacyId }: legacyId is the pre-per-user ID (content hash
+// only), used to recognise books uploaded before this change so they aren't
+// added a second time.
 export async function hashEpubFile(uri) {
   const file   = new File(uri)
   const base64 = await file.base64()
   const raw    = base64.replace(/^data:[^;]+;base64,/, '')
   // Hash first ~64KB (87380 base64 chars ≈ 65536 bytes)
   const chunk  = raw.slice(0, 87380)
-  const hash   = await Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    chunk
-  )
-  return hash.slice(0, 16)
+  const [id, legacyId] = await Promise.all([
+    sha16(`${requireUserId()}:upload:${chunk}`),
+    sha16(chunk),
+  ])
+  return { id, legacyId }
+}
+
+// Find a store book already in this user's local library — by its slug
+// (covers books saved under old-style IDs) or by its current ID.
+export async function findStoreBook(slug) {
+  const [books, id] = await Promise.all([getAllBooks(), storeBookId(slug)])
+  return books.find(b => b.seSlug === slug) || books.find(b => b.id === id) || null
 }
 
 export async function getBookLocations(bookId) {
@@ -150,40 +196,88 @@ export async function saveBookLocations(bookId, locations) {
 
 // ── Download EPUB from URL (lazy load on first open) ─────────────────────────
 // Called by useOpenBook when user taps a cloud-synced book that hasn't been
+// ── Standard Ebooks download links ────────────────────────────────────────────
+// SE no longer serves the EPUB at /downloads/<file>.epub directly: that URL
+// returns a small "thank you" page whose <meta refresh> points at the same
+// file with a single-use ?download-token=… . Browsers follow it silently;
+// we have to do it ourselves. Non-SE URLs (e.g. Supabase signed URLs) pass
+// through unchanged. Call this right before each download — tokens are
+// one-shot, so never cache or reuse the result.
+export async function resolveEpubDownloadUrl(url) {
+  if (!/^https?:\/\/(www\.)?standardebooks\.org\//i.test(url)) return url
+  const clean = url.replace(/[?&]source=download\b/, '').replace(/\?$/, '')
+  try {
+    const res = await fetch(clean, { headers: { Accept: 'text/html,application/xhtml+xml' } })
+    const type = res.headers.get('content-type') || ''
+    if (type.includes('epub') || type.includes('octet-stream')) return clean // served directly
+    const html = await res.text()
+    const m = html.match(/http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"']+)["']/i)
+      || html.match(/href=["']([^"']*download-token=[^"']+)["']/i)
+    if (!m) return clean
+    const next = m[1].replace(/&amp;/g, '&')
+    return next.startsWith('http') ? next : `https://standardebooks.org${next.startsWith('/') ? '' : '/'}${next}`
+  } catch {
+    return clean
+  }
+}
+
 // downloaded yet. Downloads from Supabase Storage signed URL or SE CDN.
 // Returns the local URI of the saved file.
-export async function downloadEpubFromUrl(bookId, url) {
+// Fetch a URL into memory with progress + cancel. XHR (not File.downloadFileAsync)
+// because only XHR reports bytes as they arrive. EPUBs are a few MB, so holding
+// one in memory is fine.
+function xhrDownload(url, { headers, onProgress, onStart } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('GET', url)
+    xhr.responseType = 'arraybuffer'
+    for (const k in headers || {}) { try { xhr.setRequestHeader(k, headers[k]) } catch {} }
+    xhr.onprogress = (e) => onProgress?.(e.loaded, e.lengthComputable ? e.total : 0)
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(new Uint8Array(xhr.response))
+      else reject(new Error(`Download failed: HTTP ${xhr.status}`))
+    }
+    xhr.onerror = () => reject(new Error('Download failed — check your connection'))
+    xhr.ontimeout = () => reject(new Error('Download timed out'))
+    xhr.onabort = () => { const e = new Error('Download cancelled'); e.cancelled = true; reject(e) }
+    xhr.timeout = 5 * 60 * 1000
+    onStart?.(() => xhr.abort())   // hand the caller an abort function
+    xhr.send()
+  })
+}
+
+export async function downloadEpubFromUrl(bookId, url, { headers, onProgress, onStart, onPhase } = {}) {
   const dest = epubFile(bookId)
   if (dest.exists) return dest.uri  // already on device — return immediately
 
   ensureDir(booksDir())
 
-  // Use legacy downloadAsync — most reliable for URL→file on Android in Expo Go
-  // The new File API has no built-in download method
-  const { downloadAsync, cacheDirectory } = await import('expo-file-system/legacy')
-  const cacheUri = `${cacheDirectory}${bookId}_dl.epub`
+  onPhase?.('resolving')
+  const target = await resolveEpubDownloadUrl(url)   // fresh SE token if needed
+  onPhase?.('downloading')
+  const bytes = await xhrDownload(target, {
+    headers: {
+      Accept: 'application/epub+zip,application/octet-stream,*/*',
+      ...headers,
+    },
+    onProgress,
+    onStart,
+  })
 
-  const result = await downloadAsync(
-    url.includes('?') ? url : `${url}?source=download`,
-    cacheUri
-  )
-  if (result.status !== 200) {
-    throw new Error(`Download failed: HTTP ${result.status}`)
-  }
-
-  // Validate ZIP magic bytes (PK\x03\x04) — catches HTML error pages served as 200
-  const srcFile = new File(result.uri)
-  const bytes   = await srcFile.bytes()
+  // Validate ZIP magic bytes (PK\x03\x04) — catches HTML pages served as 200
   if (bytes.length < 1000 || bytes[0] !== 0x50 || bytes[1] !== 0x4B) {
-    try { srcFile.delete() } catch {}
-    throw new Error('Downloaded file is not a valid EPUB (failed ZIP validation)')
+    throw new Error('Downloaded file is not a valid EPUB.')
   }
 
-  // Move from cache to permanent books directory
+  // Write to cache, then move into the library — a half-written file never
+  // sits where the reader looks.
+  onPhase?.('saving')
+  const tmp = new File(Paths.cache, `${bookId}_dl.epub`)
+  if (tmp.exists) tmp.delete()
+  tmp.create()
+  tmp.write(bytes)
   if (dest.exists) dest.delete()
-  srcFile.copy(dest)
-  try { srcFile.delete() } catch {}
-
+  tmp.move(dest)
   return dest.uri
 }
 

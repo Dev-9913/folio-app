@@ -13,12 +13,14 @@ async function generateText(prompt, { maxTokens = 1024, temperature = 0.7 } = {}
   const client = getAI()
   if (!client) return null
   const response = await client.models.generateContent({
-    model:    'gemini-2.5-flash',
-    contents: prompt,
+    model:    'gemini-3.5-flash-lite',
+    contents: prompt, 
+    // Gemini 3.x configures thinking with thinkingLevel (thinkingBudget is the
+    // old 2.x knob). 3.5 Flash-Lite already defaults to "minimal", so nothing
+    // is set. temperature is currently ignored by 3.x models but still accepted.
     config:   {
       maxOutputTokens: maxTokens,
       temperature,
-      thinkingConfig: { thinkingBudget: 0 },
     },
   })
   return response.text
@@ -32,17 +34,19 @@ export async function handleQuery({ text, bookId, cfi, action, progress }) {
 
   const systemCtx = `You are a literary AI assistant. The reader is ${Math.round(progress || 0)}% through the book. Be clear and complete — always finish your sentences and thoughts. Never reveal future plot events. Plain text only, no markdown.`
 
-  let response
+  let response = null
   try {
-    const result = await generateText(
+    response = await generateText(
       `${systemCtx}\n\n${buildPrompt(action, text)}`,
       { maxTokens: 1500, temperature: 0.7 }
     )
-    response = result || mockResponse(action)
   } catch (err) {
     console.error('Gemini query error:', err.message)
-    response = mockResponse(action)
   }
+
+  // Only cache real answers — a cached fallback would keep serving the canned
+  // text for 2 hours after Gemini recovers.
+  if (!response) return { response: mockResponse(action), fallback: true }
 
   const result = { response }
   await cacheSet(cacheKey, result, 7200)
@@ -67,6 +71,7 @@ export async function handleChat({ message, history, bookId, bookTitle, progress
 }
 
 // ── Imagine — context-aware prompt + 3-layer image generation fallback ────────
+// ── Imagine — context-aware prompt + Concurrent Image Racing & Parallel Execution ──
 export async function handleImagine({ text, bookId, bookTitle, progress }) {
   const cacheKey = `imagine:${bookId}:${hashStr(text)}`
   const cached   = await cacheGet(cacheKey)
@@ -75,33 +80,24 @@ export async function handleImagine({ text, bookId, bookTitle, progress }) {
   const client = getAI()
   const pct    = Math.round(progress || 0)
 
-  // ── Single Gemini call: excerpt + book title + progress → detailed image prompt
-  // Gemini uses its training knowledge of the book AND the raw excerpt together.
-  // This gives character appearances (skin, hair, clothing, distinctive features),
-  // world/setting details, and the exact mood of this scene — all in one shot.
+  // 1. Generate the enriched image prompt first
   let imagePrompt = `Cinematic fantasy illustration of a scene from "${bookTitle || 'a novel'}": ${text.slice(0, 200)}, painterly, highly detailed, dramatic lighting`
 
   try {
     if (client) {
       const enriched = await generateText(
-         `You are an expert at writing photorealistic image generation prompts for literary scenes.\n\n` +
+        `You are an expert at writing photorealistic image generation prompts for literary scenes.\n\n` +
         `Book: "${bookTitle || 'Unknown'}"\n` +
         `Reader is ${pct}% through the book.\n\n` +
         `Excerpt:\n"${text.slice(0, 600)}"\n\n` +
         `Using your knowledge of this book AND the excerpt above, write a single image generation prompt (80-120 words) that:\n` +
-        `1. Names and physically describes every character present — ` +
-        `exact skin tone, hair color, eye color, face structure, build, and the precise clothing or armor they wear in this book. ` +
-        `Include distinctive features (scars, unusual eyes, glowing effects, etc.)\n` +
-        `2. Describes the specific real-world setting — architecture, landscape, weather, natural or artificial light sources, time of day, colors\n` +
-        `3. Captures the exact action and emotional tension of this moment\n` +
-        `4. Ends with ONLY these style keywords (copy them exactly): ` +
-        `photorealistic, cinematic photography, 85mm lens, shallow depth of field, cinematic lighting, ` +
-        `film grain, 8K resolution, hyperrealistic, shot on Sony A7R, RAW photo\n\n` +
+        `1. Names and physically describes every character present — exact skin tone, hair color, eye color, face structure, build, and precise clothing. Include distinctive features.\n` +
+        `2. Describes specific setting — architecture, landscape, weather, lighting, time of day, colors.\n` +
+        `3. Captures exact action and emotional tension.\n` +
+        `4. Ends with ONLY these style keywords: photorealistic, cinematic photography, 85mm lens, shallow depth of field, cinematic lighting, film grain, 8K resolution, hyperrealistic, shot on Sony A7R, RAW photo\n\n` +
         `CRITICAL RULES:\n` +
         `- Never use words like: illustration, painting, artwork, drawn, render, fantasy art, anime, cartoon, digital art, concept art\n` +
-        `- Describe characters as real people with real proportions, not stylized\n` +
-        `- Be extremely specific — no vague descriptions like "a warrior" or "a young woman"\n` +
-        `- Output only the prompt text, no preamble, no commentary, no quotes around it`,
+        `- Output only the prompt text, no preamble, no quotes around it`,
         { maxTokens: 400, temperature: 0.6 }
       )
       if (enriched) imagePrompt = enriched.trim()
@@ -111,119 +107,90 @@ export async function handleImagine({ text, bookId, bookTitle, progress }) {
     console.warn('[Imagine] Prompt generation failed:', err.message)
   }
 
-  // ── Helper: convert raw image blob response → base64 data URL ────────────
-async function blobResponseToBase64(response) {
-  const contentType = response.headers.get('content-type') || 'image/jpeg'
-  // Reject if server returned JSON (error body) instead of an image
-  if (contentType.includes('application/json')) {
-    const body = await response.text()
-    throw new Error(`Expected image, got JSON: ${body.slice(0, 200)}`)
-  }
-  const arrayBuffer = await response.arrayBuffer()
-  // Reject suspiciously small responses (likely an error page, not an image)
-  if (arrayBuffer.byteLength < 1000) {
-    throw new Error(`Response too small to be an image: ${arrayBuffer.byteLength} bytes`)
-  }
-  const base64 = Buffer.from(arrayBuffer).toString('base64')
-  return `data:${contentType.split(';')[0]};base64,${base64}`
-}
-
-  let imageUrl = null
-
-  // ── Layer 1: HuggingFace FLUX.1-schnell (fastest, best quality) ──────────
-  if (!imageUrl && process.env.HF_TOKEN) {
-    try {
-      console.log('[Imagine] Trying HF FLUX.1-schnell...')
-      const res = await fetch(
-        'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell',
-        {
-          method:  'POST',
-          headers: {
-            'Authorization': `Bearer ${process.env.HF_TOKEN}`,
-            'Content-Type':  'application/json',
-          },
-          body:   JSON.stringify({ inputs: imagePrompt }),
-          signal: AbortSignal.timeout(25000),
-        }
-      )
-      if (res.ok) {
-        imageUrl = await blobResponseToBase64(res)
-        console.log('[Imagine] FLUX.1-schnell success')
-      } else {
-        console.warn('[Imagine] FLUX.1-schnell failed:', res.status, await res.text())
-      }
-    } catch (err) {
-      console.warn('[Imagine] FLUX.1-schnell error:', err.message)
+  // Helper: convert raw image blob response → base64 data URL
+  async function blobResponseToBase64(response) {
+    const contentType = response.headers.get('content-type') || 'image/jpeg'
+    if (contentType.includes('application/json')) {
+      const body = await response.text()
+      throw new Error(`Expected image, got JSON: ${body.slice(0, 200)}`)
     }
-  }
-
-  // ── Layer 2: HuggingFace stable-diffusion-3-medium ───────────────────────
-  if (!imageUrl && process.env.HF_TOKEN) {
-    try {
-      console.log('[Imagine] Trying HF SD3-medium...')
-      const res = await fetch(
-        'https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-3-medium-diffusers',
-        {
-          method:  'POST',
-          headers: {
-            'Authorization': `Bearer ${process.env.HF_TOKEN}`,
-            'Content-Type':  'application/json',
-          },
-          body:   JSON.stringify({ inputs: imagePrompt }),
-          signal: AbortSignal.timeout(30000),
-        }
-      )
-      if (res.ok) {
-        imageUrl = await blobResponseToBase64(res)
-        console.log('[Imagine] SD3-medium success')
-      } else {
-        console.warn('[Imagine] SD3-medium failed:', res.status, await res.text())
-      }
-    } catch (err) {
-      console.warn('[Imagine] SD3-medium error:', err.message)
+    const arrayBuffer = await response.arrayBuffer()
+    if (arrayBuffer.byteLength < 1000) {
+      throw new Error(`Response too small: ${arrayBuffer.byteLength} bytes`)
     }
+    const base64 = Buffer.from(arrayBuffer).toString('base64')
+    return `data:${contentType.split(';')[0]};base64,${base64}`
   }
 
-  // ── Layer 3: Cloudflare Worker (SDXL-base-1.0) ───────────────────────────
-  if (!imageUrl && process.env.CF_IMAGE_URL && process.env.CF_IMAGE_KEY) {
-    try {
-      console.log('[Imagine] Trying Cloudflare SDXL...')
-      const res = await fetch(process.env.CF_IMAGE_URL, {
-        method:  'POST',
-        headers: {
-          'Authorization': `Bearer ${process.env.CF_IMAGE_KEY}`,
-          'Content-Type':  'application/json',
-        },
-        body:   JSON.stringify({ prompt: imagePrompt }),
-        signal: AbortSignal.timeout(30000),
+  // Helper to fetch from an image API with a clean timeout
+  async function fetchModel(url, key, payload, timeoutMs = 20000, modelName = 'Model') {
+    console.log(`[Imagine] Trying ${modelName}...`)
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) throw new Error(`${modelName} failed (${res.status}): ${await res.text()}`)
+    const base64 = await blobResponseToBase64(res)
+    console.log(`[Imagine] ${modelName} success!`)
+    return base64
+  }
+
+  // 2. Image generation — providers tried in order, first success wins.
+  // Both have free quotas that renew daily:
+  //   • Cloudflare Workers AI — 10k neurons/day (~170 FLUX.1-schnell images)
+  //   • HF ZeroGPU Space     — 5 GPU-min/day on a free account
+  // (The HF *Inference API* is not used: FLUX.1-schnell was removed from
+  // hf-inference and SD3-medium there needs paid credits.)
+  async function getWinningImage() {
+    const providers = []
+    if (process.env.CF_IMAGE_URL && process.env.CF_IMAGE_KEY) {
+      providers.push({
+        name: 'Cloudflare FLUX.1-schnell',
+        run:  () => fetchModel(process.env.CF_IMAGE_URL, process.env.CF_IMAGE_KEY, { prompt: imagePrompt }, 30000, 'Cloudflare FLUX.1-schnell'),
       })
-      if (res.ok) {
-        imageUrl = await blobResponseToBase64(res)
-        console.log('[Imagine] Cloudflare SDXL success')
-      } else {
-        console.warn('[Imagine] Cloudflare SDXL failed:', res.status, await res.text())
+    }
+    if (process.env.HF_TOKEN) {
+      providers.push({
+        name: 'HF ZeroGPU FLUX.1-schnell',
+        run:  () => zeroGpuImage(imagePrompt, process.env.HF_TOKEN),
+      })
+    }
+
+    for (const p of providers) {
+      try {
+        return await p.run()
+      } catch (err) {
+        console.warn(`[Imagine] ${p.name} error:`, err.message)
       }
-    } catch (err) {
-      console.warn('[Imagine] Cloudflare SDXL error:', err.message)
     }
+    return null
   }
 
-  // ── Scene description: always generated, shown below image or alone ───────
-  let description = null
-  try {
-    if (client) {
-      description = await generateText(
-        `In 2-3 vivid sentences, describe what this scene looks like visually — ` +
-        `the characters, setting, lighting, and mood. Write as if describing a painting. ` +
-        `Scene from "${bookTitle || 'the book'}" (${pct}% through):\n"${text.slice(0, 300)}"`,
-        { maxTokens: 150, temperature: 0.75 }
-      )
-    }
-  } catch {}
-
-  if (!description) {
-    description = `${text.slice(0, 150)}…`
+  // 3. Define the Scene Description Task
+  async function getDescription() {
+    try {
+      if (client) {
+        return await generateText(
+          `In 2-3 vivid sentences, describe what this scene looks like visually — ` +
+          `the characters, setting, lighting, and mood. Write as if describing a painting. ` +
+          `Scene from "${bookTitle || 'the book'}" (${pct}% through):\n"${text.slice(0, 300)}"`,
+          { maxTokens: 150, temperature: 0.75 }
+        )
+      }
+    } catch {}
+    return `${text.slice(0, 150)}…`
   }
+
+  // 4. EXECUTE IN PARALLEL: Image Race + Text Description run at the same time!
+  const [imageUrl, description] = await Promise.all([
+    getWinningImage(),
+    getDescription()
+  ])
 
   const result = {
     imageUrl,
@@ -231,6 +198,7 @@ async function blobResponseToBase64(response) {
     description,
     placeholder: !imageUrl,
   }
+  
   await cacheSet(cacheKey, result, imageUrl ? 86400 : 300)
   return result
 }
@@ -261,6 +229,43 @@ export async function generateRecap(book, summaries, type, progress) {
     console.error('Gemini recap error:', err.message)
   }
   return mockRecap(type, book?.title)
+}
+
+// ── HF ZeroGPU Space (Gradio API) ─────────────────────────────────────────────
+// Calls the official FLUX.1-schnell Space. Two steps: POST the job → get an
+// event id → GET the event stream until "complete", which carries a file URL.
+// The Bearer token makes the run count against the account's daily ZeroGPU
+// quota (5 min free) instead of the shared anonymous one.
+const ZEROGPU_HOST = 'https://black-forest-labs-flux-1-schnell.hf.space'
+
+async function zeroGpuImage(prompt, token, timeoutMs = 60000) {
+  console.log('[Imagine] Trying HF ZeroGPU FLUX.1-schnell...')
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+  const signal  = AbortSignal.timeout(timeoutMs)
+
+  // [prompt, seed, randomize_seed, width, height, num_inference_steps]
+  const start = await fetch(`${ZEROGPU_HOST}/gradio_api/call/infer`, {
+    method: 'POST', headers, signal,
+    body: JSON.stringify({ data: [prompt.slice(0, 2000), 0, true, 1024, 1024, 4] }),
+  })
+  if (!start.ok) throw new Error(`ZeroGPU start failed (${start.status}): ${(await start.text()).slice(0, 200)}`)
+  const { event_id } = await start.json()
+
+  const stream = await (await fetch(`${ZEROGPU_HOST}/gradio_api/call/infer/${event_id}`, { headers, signal })).text()
+  if (!/event:\s*complete/.test(stream)) {
+    // Quota exhaustion / queue errors arrive as "event: error"
+    throw new Error(`ZeroGPU failed: ${stream.trim().split('\n').slice(-1)[0].slice(0, 200)}`)
+  }
+  const fileUrl = stream.match(/"url":\s*"([^"]+)"/)?.[1]
+  if (!fileUrl) throw new Error('ZeroGPU returned no image URL')
+
+  const img = await fetch(fileUrl, { signal })
+  if (!img.ok) throw new Error(`ZeroGPU image fetch failed (${img.status})`)
+  const buf = Buffer.from(await img.arrayBuffer())
+  if (buf.length < 1000) throw new Error(`ZeroGPU image too small: ${buf.length} bytes`)
+  const type = (img.headers.get('content-type') || 'image/webp').split(';')[0]
+  console.log('[Imagine] HF ZeroGPU FLUX.1-schnell success!')
+  return `data:${type};base64,${buf.toString('base64')}`
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

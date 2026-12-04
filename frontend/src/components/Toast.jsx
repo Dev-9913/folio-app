@@ -1,22 +1,27 @@
-import { View, Text, TouchableOpacity, Animated, useRef } from 'react-native'
-import { useMemo } from 'react'
+import { useEffect, useRef } from 'react'
+import { View, Text, Pressable, Animated, StyleSheet, Easing } from 'react-native'
+import { Feather } from '@expo/vector-icons'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useUIStore } from '../stores/uiStore'
+import { colors, fonts, radius, shadow } from '../theme'
 
-const TYPE_STYLES = {
-  info:    { container: 'bg-folio-elevated border-folio-border',         text: 'text-folio-light' },
-  success: { container: 'bg-folio-success/15 border-folio-success/40',   text: 'text-folio-success' },
-  error:   { container: 'bg-folio-error/10  border-folio-error/40',      text: 'text-folio-error' },
+const KIND = {
+  info:    { icon: 'info',          color: colors.textSoft },
+  success: { icon: 'check-circle',  color: colors.success },
+  error:   { icon: 'alert-circle',  color: colors.error },
 }
 
+// Toasts float above the tab bar, slide up on arrival.
 export default function Toast() {
-  const { toasts, removeToast } = useUIStore()
+  const toasts      = useUIStore((s) => s.toasts)
+  const removeToast = useUIStore((s) => s.removeToast)
+  const insets      = useSafeAreaInsets()
   if (!toasts.length) return null
 
   return (
     <View
-      className="absolute bottom-20 left-0 right-0 items-center gap-2 px-6"
       pointerEvents="box-none"
-      style={{ zIndex: 9999 }}
+      style={[st.wrap, { bottom: Math.max(insets.bottom, 8) + 84 }]}
     >
       {toasts.map((t) => (
         <ToastItem key={t.id} toast={t} onDismiss={() => removeToast(t.id)} />
@@ -26,19 +31,33 @@ export default function Toast() {
 }
 
 function ToastItem({ toast, onDismiss }) {
-  const style = TYPE_STYLES[toast.type] ?? TYPE_STYLES.info
-
+  const k = KIND[toast.type] ?? KIND.info
+  const a = useRef(new Animated.Value(0)).current
+  useEffect(() => {
+    Animated.timing(a, { toValue: 1, duration: 240, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start()
+  }, [])
   return (
-    <View
-      className={`flex-row items-center gap-3 px-4 py-3 rounded-full border ${style.container}`}
-      style={{ maxWidth: 320 }}
+    <Animated.View
+      style={[st.toast, {
+        opacity: a,
+        transform: [{ translateY: a.interpolate({ inputRange: [0, 1], outputRange: [16, 0] }) }],
+      }]}
     >
-      <Text className={`flex-1 text-xs font-medium ${style.text}`} numberOfLines={2}>
-        {toast.message}
-      </Text>
-      <TouchableOpacity onPress={onDismiss} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-        <Text className={`text-xs opacity-60 ${style.text}`}>✕</Text>
-      </TouchableOpacity>
-    </View>
+      <Feather name={k.icon} size={16} color={k.color} />
+      <Text style={st.text} numberOfLines={2}>{toast.message}</Text>
+      <Pressable onPress={onDismiss} hitSlop={10} accessibilityLabel="Dismiss">
+        <Feather name="x" size={15} color={colors.muted} />
+      </Pressable>
+    </Animated.View>
   )
 }
+
+const st = StyleSheet.create({
+  wrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center', gap: 8, paddingHorizontal: 20, zIndex: 9999 },
+  toast: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, maxWidth: 380, alignSelf: 'center',
+    backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border,
+    borderRadius: radius.pill, paddingHorizontal: 16, paddingVertical: 12, ...shadow.card,
+  },
+  text: { flexShrink: 1, color: colors.text, fontFamily: fonts.medium, fontSize: 13 },
+})

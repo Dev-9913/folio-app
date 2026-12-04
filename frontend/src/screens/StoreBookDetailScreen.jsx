@@ -1,78 +1,19 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
-  View, Text, Image, TouchableOpacity, ScrollView,
-  ActivityIndicator, StyleSheet, Modal, Alert,
+  View, Text, Image, Modal, Alert, Pressable, Share, Animated, StyleSheet,
 } from 'react-native'
 import { WebView }                     from 'react-native-webview'
-import { SafeAreaView }                from 'react-native-safe-area-context'
+import { useSafeAreaInsets }           from 'react-native-safe-area-context'
+import { LinearGradient }              from 'expo-linear-gradient'
+import { Feather }                     from '@expo/vector-icons'
 import { useNavigation, useRoute }     from '@react-navigation/native'
-import { useStoreBook, useGetFreeBook, useCreateOrder, useVerifyAndDownload, usePurchases } from '../hooks/useStore'
-import { epubExists } from '../utils/bookStore'
-
-// ── DESIGN SYSTEM CONSTANTS ──────────────────────────────────────────────────
-const ACCENT = '#E8A838'
-const BG     = '#0F0E0C'
-const CARD   = '#1A1916'
-const ELV    = '#242220'
-const BORDER = '#2E2C28'
-const TEXT   = '#F0EBE1'
-const MUTED  = '#8A8070'
-const LIGHT  = '#C8BFB0'
-const GREEN  = '#5DBB8A'
-
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-
-// ── EDGE CDN PROXY HELPER ────────────────────────────────────────────────────
-function getOptimizedCoverUrl(rawUrl, width = 600) {
-  if (!rawUrl) return null;
-  const cleanUrl = rawUrl.replace(/^https?:\/\//, '');
-  return `https://wsrv.nl/?url=${encodeURIComponent(cleanUrl)}&w=${width}&output=webp&q=80&il`;
-}
-
-// ── HIGH-PERFORMANCE HIGH-AVAILABILITY IMAGE LAYER ──────────────────────────
-const OptimizedCover = React.memo(({ url, style, fallbackSize = 24 }) => {
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(false)
-
-  const imageSource = useMemo(() => ({
-    uri: url,
-    cache: 'force-cache', 
-    headers: {
-      'User-Agent': BROWSER_UA,
-      'Referer': 'https://standardebooks.org/'
-    }
-  }), [url])
-
-  if (!url || error) {
-    return (
-      <View style={[style, s.coverFallbackContainer]}>
-        <Text style={{ fontSize: fallbackSize }}>📖</Text>
-      </View>
-    )
-  }
-
-  return (
-    <View style={style}>
-      <Image 
-        source={imageSource}
-        style={StyleSheet.absoluteFill} 
-        resizeMode="cover"
-        fadeDuration={150}
-        onLoadStart={() => setLoading(true)}
-        onLoadEnd={() => setLoading(false)}
-        onError={() => {
-          setLoading(false)
-          setError(true)
-        }}
-      />
-      {loading && (
-        <View style={[StyleSheet.absoluteFill, s.coverSpinner]}>
-          <ActivityIndicator size="small" color={ACCENT} />
-        </View>
-      )}
-    </View>
-  )
-})
+import { useStoreBook, useCreateOrder, useVerifyAndDownload, usePurchases } from '../hooks/useStore'
+import { epubExists, findStoreBook } from '../utils/bookStore'
+import { colors, fonts, type, radius, shadow, coverUrl } from '../theme'
+import { Button, IconButton, BookCover, FadeIn, Skeleton, ProgressBar, haptic } from '../components/ui'
+import {
+  useDownloads, downloadStoreBook, cancelDownload, isActive, formatBytes, formatSpeed, formatEta,
+} from '../services/downloads'
 
 function buildRazorpayHtml({ orderId, amount, currency, key, bookTitle }) {
   const safeTitle = (bookTitle || '').replace(/'/g, "\\'")
@@ -81,9 +22,9 @@ function buildRazorpayHtml({ orderId, amount, currency, key, bookTitle }) {
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <style>
-  body{margin:0;background:#0F0E0C;display:flex;align-items:center;
+  body{margin:0;background:#0D0D0E;display:flex;align-items:center;
        justify-content:center;height:100vh;font-family:sans-serif}
-  p{color:#8A8070;font-size:14px;text-align:center;padding:20px}
+  p{color:#9CA3AF;font-size:14px;text-align:center;padding:20px}
 </style>
 </head>
 <body>
@@ -99,7 +40,7 @@ function buildRazorpayHtml({ orderId, amount, currency, key, bookTitle }) {
     order_id:    '${orderId}',
     name:        'Folio',
     description: '${safeTitle}',
-    theme:       { color:'${ACCENT}', backdrop_color:'#0F0E0C' },
+    theme:       { color:'#F4B942', backdrop_color:'#0D0D0E' },
     handler: function(r){
       send({ type:'success', razorpay_order_id:r.razorpay_order_id,
              razorpay_payment_id:r.razorpay_payment_id, razorpay_signature:r.razorpay_signature })
@@ -119,6 +60,7 @@ function buildRazorpayHtml({ orderId, amount, currency, key, bookTitle }) {
 
 export default function StoreBookDetailScreen() {
   const nav   = useNavigation()
+  const insets = useSafeAreaInsets()
   const route = useRoute()
 
   const { book: passedBook } = route.params
@@ -130,9 +72,10 @@ export default function StoreBookDetailScreen() {
   const [checkoutVisible, setCheckoutVisible] = useState(false)
   const [actionLoading,   setActionLoading]   = useState(false)
   const [checkoutReady,   setCheckoutReady]   = useState(false)
-  const [isDownloaded,    setIsDownloaded]    = useState(false)
+  // Local library ID of this store book when its EPUB is on the device, else null
+  const [ownedBookId,     setOwnedBookId]     = useState(null)
+  const isDownloaded = !!ownedBookId
 
-  const getFreeBook       = useGetFreeBook()
   const createOrder       = useCreateOrder()
   const verifyAndDownload = useVerifyAndDownload()
   const { data: purchases = [] } = usePurchases()
@@ -141,35 +84,15 @@ export default function StoreBookDetailScreen() {
 
   useEffect(() => {
     if (!book?.id) return
-    const slugHash = (book.id || '').replace(/\//g, '_').replace(/-/g, '').slice(0, 16)
-    const bookId   = slugHash.padEnd(16, '0')
-    setIsDownloaded(epubExists(bookId))
+    let cancelled = false
+    setOwnedBookId(null)
+    findStoreBook(book.id)
+      .then(found => {
+        if (!cancelled) setOwnedBookId(found && epubExists(found.id) ? found.id : null)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
   }, [book?.id])
-
-  const handleGetFree = () => {
-    getFreeBook.mutate(
-      { slug: book.id, epubUrl: book.epubUrl, title: book.title, author: book.author, coverUrl: book.coverUrl },
-      {
-        onSuccess: ({ bookId, alreadyOwned }) => {
-          if (alreadyOwned) {
-            Alert.alert('Already in Library', `"${book.title}" is already in your library.`)
-          } else {
-            Alert.alert(
-              'Added!',
-              `"${book.title}" is now in your library.`,
-              [
-                { text: 'Read Now', onPress: () => nav.navigate('Reader', {
-                    book: { id: bookId, title: book.title, author: book.author, coverColor: '#2D3561' }
-                  })
-                },
-                { text: 'Keep Browsing', style: 'cancel' },
-              ]
-            )
-          }
-        },
-      }
-    )
-  }
 
   const handleBuy = async () => {
     setActionLoading(true)
@@ -216,17 +139,8 @@ export default function StoreBookDetailScreen() {
           },
           {
             onSuccess: ({ bookId }) => {
-              Alert.alert(
-                'Purchase Successful!',
-                `"${book.title}" has been added to your library.`,
-                [
-                  { text: 'Read Now', onPress: () => nav.navigate('Reader', {
-                      book: { id: bookId, title: book.title, author: book.author, coverColor: '#2D3561' }
-                    })
-                  },
-                  { text: 'OK', style: 'cancel' },
-                ]
-              )
+              setOwnedBookId(bookId)
+              haptic.success()
             },
           }
         )
@@ -240,223 +154,251 @@ export default function StoreBookDetailScreen() {
     } catch {}
   }
 
-  const isBusy = getFreeBook.isPending || verifyAndDownload.isPending || actionLoading
+
+  // Download state lives in the app-wide manager, so it survives leaving this page
+  const job = useDownloads((st) => (book?.id ? st.jobs[book.id] : undefined))
+  const downloading = isActive(job)
+  useEffect(() => {
+    if (job?.status === 'done' && job.bookId) setOwnedBookId(job.bookId)
+  }, [job?.status, job?.bookId])
+  const isBusy = verifyAndDownload.isPending || actionLoading
+  const [descOpen, setDescOpen] = useState(false)
+  const scrollY = useRef(new Animated.Value(0)).current
+  const cover = coverUrl(book?.coverUrl, 600)
+
+  const download = () => downloadStoreBook(
+    { slug: book.id, epubUrl: book.epubUrl, title: book.title, author: book.author, coverUrl: book.coverUrl },
+  ).then(({ bookId }) => { setOwnedBookId(bookId); haptic.success() }).catch(() => {})
+  const readNow = () => nav.navigate('Reader', {
+    book: { id: ownedBookId, title: book.title, author: book.author, coverUri: book.coverUrl, coverColor: '#2D3561' },
+  })
+  const share = () => Share.share({
+    message: `${book.title} by ${book.author} — free on Standard Ebooks: https://standardebooks.org/ebooks/${book.id}`,
+  }).catch(() => {})
+
+  // Header fades in once the title scrolls away
+  const headerBg = scrollY.interpolate({ inputRange: [120, 190], outputRange: [0, 1], extrapolate: 'clamp' })
+
+  let primary
+  if (downloading) {
+    primary = <DownloadCard job={job} onCancel={() => cancelDownload(book.id)} />
+  } else if (isDownloaded) {
+    primary = <Button title="Read Now" icon="book-open" onPress={readNow}  />
+  } else if (book?.isPaid && !isPurchased) {
+    primary = <Button title={`Buy · ₹${(book.price ?? 0) / 100}`} icon="lock" onPress={handleBuy} loading={isBusy}  />
+  } else if (book?.isPaid && isPurchased) {
+    primary = <Button title="Download to Library" icon="download" onPress={download} loading={isBusy}  />
+  } else {
+    primary = (
+      <Button
+        title={book?.epubUrl ? 'Add to Library' : 'EPUB unavailable'}
+        icon="plus" iconRight={book?.epubUrl ? 'download' : undefined}
+        onPress={download} loading={isBusy} disabled={!book?.epubUrl} 
+      />
+    )
+  }
 
   return (
-    <SafeAreaView style={s.root}>
-      <View style={s.header}>
-        <TouchableOpacity onPress={() => nav.goBack()} style={s.backBtn}>
-          <Text style={s.backArrow}>←</Text>
-        </TouchableOpacity>
-        <Text style={s.headerTitle} numberOfLines={1}>{book?.title}</Text>
-      </View>
-
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.content}>
-        
-        {/* ── UPGRADED COVER WRAP WITH EDGE CDN PROXY (600px width) ── */}
-        <View style={s.coverWrap}>
-          <OptimizedCover 
-            url={getOptimizedCoverUrl(book?.coverUrl, 600)} 
-            style={s.cover} 
-            fallbackSize={56} 
+    <View style={s.root}>
+      <Animated.ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 32 }}
+        onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], { useNativeDriver: true })}
+        scrollEventThrottle={16}
+      >
+        {/* ── Hero: blurred cover backdrop, cover + key facts side by side ── */}
+        <View style={[s.hero, { paddingTop: insets.top + 60 }]}>
+          {cover && <Image source={{ uri: cover }} style={StyleSheet.absoluteFill} blurRadius={30} resizeMode="cover" />}
+          <LinearGradient
+            colors={['rgba(13,13,14,0.45)', 'rgba(13,13,14,0.8)', colors.background]}
+            locations={[0, 0.65, 1]}
+            style={StyleSheet.absoluteFill}
           />
+          <FadeIn distance={16} style={s.heroRow}>
+            <BookCover
+              uri={cover}
+              title={book?.title}
+              author={book?.author}
+              width={118}
+              rounded={8}
+              color={colors.card}
+              style={[shadow.card, { borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }]}
+            />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={s.title} numberOfLines={4}>{book?.title}</Text>
+              <Text style={s.author} numberOfLines={2}>{book?.author}</Text>
+              <View style={s.metaRow}>
+                <View style={[s.priceTag, book?.isPaid ? s.pricePaid : s.priceFree]}>
+                  <Text style={[s.priceTagText, book?.isPaid && { color: colors.onPrimary }]}>
+                    {book?.isPaid ? `₹${(book.price ?? 0) / 100}` : 'FREE'}
+                  </Text>
+                </View>
+                {isDownloaded && (
+                  <View style={s.ownedRow}>
+                    <Feather name="check-circle" size={13} color={colors.success} />
+                    <Text style={s.ownedText}>In library</Text>
+                  </View>
+                )}
+              </View>
+            </View>
+          </FadeIn>
         </View>
 
-        <View style={s.meta}>
-          <Text style={s.title}>{book?.title}</Text>
-          <Text style={s.author}>{book?.author}</Text>
-
+        <FadeIn delay={80} style={s.body}>
           {book?.subjects?.length > 0 && (
-            <View style={s.subjectRow}>
-              {book.subjects.map(sub => (
-                <View key={sub} style={s.subjectTag}>
-                  <Text style={s.subjectTagText}>{sub}</Text>
-                </View>
+            <View style={s.tags}>
+              {book.subjects.map((sub) => (
+                <View key={sub} style={s.tag}><Text style={s.tagText}>{sub}</Text></View>
               ))}
             </View>
           )}
 
-          <View style={s.priceRow}>
-            <View style={book?.isPaid ? s.priceBadgePaid : s.priceBadgeFree}>
-              <Text style={s.priceText}>
-                {book?.isPaid ? `₹${(book.price ?? 0) / 100}` : '✓ Free'}
-              </Text>
+          <View style={{ marginTop: 16 }}>
+            {primary}
+          </View>
+          <View style={s.tabs}>
+            <View style={s.tabActive}><Text style={s.tabTextActive}>About</Text></View>
+          </View>
+          {detailLoading && !book?.description ? (
+            <View style={{ gap: 8 }}>
+              <Skeleton height={12} /><Skeleton height={12} /><Skeleton height={12} width="70%" />
             </View>
-          </View>
-
-          <View style={s.descBox}>
-            {detailLoading && !book?.description ? (
-              <View style={s.descLoading}>
-                <ActivityIndicator size="small" color={MUTED} />
-                <Text style={s.descLoadingText}>Loading description…</Text>
-              </View>
-            ) : book?.description ? (
-              <Text style={s.desc}>{book.description}</Text>
-            ) : (
-              <Text style={s.descEmpty}>No description available.</Text>
-            )}
-          </View>
-        </View>
-
-        <View style={s.ctaArea}>
-          {isDownloaded ? (
-            <TouchableOpacity
-              style={[s.ctaBtn, s.ctaBtnOwned]}
-              onPress={() => {
-                const slugHash = (book.id || '').replace(/\//g, '_').replace(/-/g, '').slice(0, 16)
-                const bookId   = slugHash.padEnd(16, '0')
-                nav.navigate('Reader', { book: { id: bookId, title: book.title, author: book.author, coverColor: '#2D3561' } })
-              }}
-            >
-              <Text style={s.ctaBtnText}>📖  Read Now</Text>
-            </TouchableOpacity>
-
-          ) : book?.isPaid ? (
-            isPurchased ? (
-              <TouchableOpacity
-                style={[s.ctaBtn, isBusy && s.ctaBtnDisabled]}
-                onPress={() => getFreeBook.mutate({
-                  slug:    book.id,
-                  epubUrl: book.epubUrl,
-                  title:   book.title,
-                  author:  book.author,
-                }, { onSuccess: () => setIsDownloaded(true) })}
-                disabled={isBusy}
-              >
-                {isBusy
-                  ? <ActivityIndicator color={BG} size="small" />
-                  : <Text style={s.ctaBtnText}>⬇  Download to Library</Text>
-                }
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                style={[s.ctaBtn, isBusy && s.ctaBtnDisabled]}
-                onPress={handleBuy}
-                disabled={isBusy}
-              >
-                {isBusy
-                  ? <ActivityIndicator color={BG} size="small" />
-                  : <Text style={s.ctaBtnText}>Buy · ₹{(book.price ?? 0) / 100}</Text>
-                }
-              </TouchableOpacity>
-            )
-
+          ) : book?.description ? (
+            <Pressable onPress={() => setDescOpen((v) => !v)}>
+              <Text style={s.desc} numberOfLines={descOpen ? undefined : 6}>{book.description}</Text>
+              {book.description.length > 320 && (
+                <View style={s.moreRow}>
+                  <Text style={s.more}>{descOpen ? 'Show less' : 'Read more'}</Text>
+                  <Feather name={descOpen ? 'chevron-up' : 'chevron-down'} size={15} color={colors.primary} />
+                </View>
+              )}
+            </Pressable>
           ) : (
-            <TouchableOpacity
-              style={[s.ctaBtn, (isBusy || !book?.epubUrl) && s.ctaBtnDisabled]}
-              onPress={() => getFreeBook.mutate({
-                slug:    book.id,
-                epubUrl: book.epubUrl,
-                title:   book.title,
-                author:  book.author,
-              }, { onSuccess: () => setIsDownloaded(true) })}
-              disabled={isBusy || !book?.epubUrl}
-            >
-              {isBusy
-                ? <ActivityIndicator color={BG} size="small" />
-                : <Text style={s.ctaBtnText}>
-                    {book?.epubUrl ? '+ Add to Library — Free' : 'EPUB unavailable'}
-                  </Text>
-              }
-            </TouchableOpacity>
+            <Text style={[type.body, { color: colors.muted }]}>No description available.</Text>
           )}
 
-          <Text style={s.ctaDisclaimer}>
-            {book?.isPaid
-              ? 'Secure payment via Razorpay · Test mode'
-              : 'Public domain · Standard Ebooks'}
+          <Text style={s.disclaimer}>
+            {book?.isPaid ? 'Secure payment via Razorpay · Test mode' : 'Public domain · Standard Ebooks'}
           </Text>
-        </View>
-      </ScrollView>
+        </FadeIn>
+      </Animated.ScrollView>
 
-      {/* ── SECURE TRANSACTIONAL WEBVIEW LAYER ── */}
+      {/* ── Floating top bar ── */}
+      <View style={[s.topBar, { paddingTop: insets.top + 6 }]} pointerEvents="box-none">
+        <Animated.View style={[StyleSheet.absoluteFill, s.topBarBg, { opacity: headerBg }]} />
+        <IconButton name="arrow-left" onPress={() => nav.goBack()} style={s.roundBtn} accessibilityLabel="Back" />
+        <Animated.Text style={[s.topTitle, { opacity: headerBg }]} numberOfLines={1}>{book?.title}</Animated.Text>
+        <IconButton name="share-2" onPress={share} style={s.roundBtn} size={18} accessibilityLabel="Share" />
+      </View>
+
+      {/* ── Checkout (Razorpay in a WebView) ── */}
       <Modal
         visible={checkoutVisible}
         animationType="slide"
         onRequestClose={() => {
-          // Hardware Back Button Intercept: State Machine Check
+          // Hardware back only closes once checkout.js has loaded
           if (checkoutReady) {
             setCheckoutVisible(false)
             setCheckoutReady(false)
           }
         }}
       >
-        <SafeAreaView style={{ flex: 1, backgroundColor: BG }}>
+        <View style={{ flex: 1, backgroundColor: colors.background, paddingTop: insets.top, paddingBottom: insets.bottom }}>
           <View style={s.checkoutHeader}>
             {checkoutReady ? (
-              <TouchableOpacity onPress={() => {
-                setCheckoutVisible(false)
-                setCheckoutReady(false)
-              }}>
-                <Text style={{ color: MUTED, fontSize: 14 }}>✕ Cancel</Text>
-              </TouchableOpacity>
-            ) : (
-              <View style={{ width: 60 }} />
-            )}
-            <Text style={{ color: TEXT, fontSize: 15, fontFamily: 'Georgia' }}>Checkout</Text>
-            <View style={{ width: 60 }} />
+              <IconButton name="x" onPress={() => { setCheckoutVisible(false); setCheckoutReady(false) }} accessibilityLabel="Cancel payment" />
+            ) : <View style={{ width: 40 }} />}
+            <Text style={type.h3}>Checkout</Text>
+            <View style={{ width: 40 }} />
           </View>
           <WebView
             source={{ html: checkoutHtml || '' }}
             onMessage={handleWebViewMessage}
             javaScriptEnabled
             originWhitelist={['*']}
-            style={{ flex: 1, backgroundColor: BG }}
+            style={{ flex: 1, backgroundColor: colors.background }}
           />
-        </SafeAreaView>
+        </View>
       </Modal>
-    </SafeAreaView>
+    </View>
+  )
+}
+
+// Live download progress: bar, bytes, speed, time left, cancel
+function DownloadCard({ job, onCancel }) {
+  const pct = job.total ? Math.round((job.loaded / job.total) * 100) : 0
+  const label =
+    job.status === 'queued'    ? 'Waiting for another download to finish…' :
+    job.status === 'resolving' ? 'Connecting to Standard Ebooks…' :
+    job.status === 'saving'    ? 'Saving to your library…' :
+    job.total ? `Downloading · ${pct}%` : 'Downloading…'
+  const detail = job.status === 'downloading'
+    ? [
+        job.total ? `${formatBytes(job.loaded)} of ${formatBytes(job.total)}` : formatBytes(job.loaded),
+        formatSpeed(job.speed),
+        formatEta(job),
+      ].filter(Boolean).join('  ·  ')
+    : ''
+  return (
+    <View style={s.dlCard}>
+      <View style={s.dlHead}>
+        <Feather name="download" size={15} color={colors.primary} />
+        <Text style={s.dlLabel} numberOfLines={1}>{label}</Text>
+        <Pressable onPress={onCancel} hitSlop={10} accessibilityLabel="Cancel download">
+          <Text style={s.dlCancel}>Cancel</Text>
+        </Pressable>
+      </View>
+      <ProgressBar value={job.status === 'saving' ? 100 : pct} height={5} style={{ marginTop: 10 }} />
+      {!!detail && <Text style={s.dlDetail}>{detail}</Text>}
+      <Text style={s.dlHint}>You can leave this page — the download keeps going.</Text>
+    </View>
   )
 }
 
 const s = StyleSheet.create({
-  root:    { flex: 1, backgroundColor: BG },
-  header:  { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14, gap: 12, borderBottomWidth: 1, borderBottomColor: BORDER },
-  backBtn: { padding: 4 },
-  backArrow:   { color: TEXT, fontSize: 22 },
-  headerTitle: { flex: 1, color: LIGHT, fontSize: 14 },
+  dlCard: { borderWidth: 1, borderColor: colors.primaryLine, backgroundColor: colors.primaryDim, borderRadius: radius.md, padding: 14 },
+  dlHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  dlLabel: { flex: 1, fontFamily: fonts.semibold, fontSize: 13.5, color: colors.text },
+  dlCancel: { fontFamily: fonts.semibold, fontSize: 13, color: colors.primary },
+  dlDetail: { fontFamily: fonts.medium, fontSize: 12, color: colors.textSoft, marginTop: 8 },
+  dlHint: { fontFamily: fonts.body, fontSize: 11, color: colors.muted, marginTop: 6 },
+  root: { flex: 1, backgroundColor: colors.background },
 
-  content:     { paddingBottom: 60 },
-  coverWrap:   { alignItems: 'center', paddingVertical: 24 },
-  cover:       { width: 160, height: 240, borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: BORDER },
-  
-  // Added spinner & fallback styles for the detail cover
-  coverSpinner: {
-    backgroundColor: 'rgba(26,25,22,0.4)',
-    alignItems: 'center',
-    justifyContent: 'center',
+  hero: { paddingHorizontal: 20, paddingBottom: 18, overflow: 'hidden' },
+  heroRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 16 },
+  body: { paddingHorizontal: 20 },
+  title: { fontFamily: fonts.headingBold, fontSize: 21, lineHeight: 27, color: colors.text },
+  author: { fontFamily: fonts.medium, fontSize: 14, color: colors.primary, marginTop: 4 },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 10 },
+  priceTag: { borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  priceFree: { backgroundColor: colors.success },
+  pricePaid: { backgroundColor: colors.primary },
+  priceTagText: { fontFamily: fonts.bold, fontSize: 10.5, letterSpacing: 0.4, color: '#FFFFFF' },
+  tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 },
+  tag: { borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 },
+  tagText: { fontFamily: fonts.medium, fontSize: 11.5, color: colors.textSoft },
+  tabs: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: colors.border, marginTop: 22, marginBottom: 12 },
+  tabActive: { borderBottomWidth: 2, borderBottomColor: colors.primary, paddingBottom: 10, paddingHorizontal: 4, marginBottom: -1 },
+  tabTextActive: { fontFamily: fonts.semibold, fontSize: 14, color: colors.text },
+
+  ownedRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  ownedText: { fontFamily: fonts.medium, fontSize: 12, color: colors.success },
+
+  desc: { fontFamily: fonts.body, fontSize: 14, lineHeight: 22, color: colors.textSoft },
+  moreRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 8 },
+  more: { fontFamily: fonts.semibold, fontSize: 13, color: colors.primary },
+  disclaimer: { fontFamily: fonts.body, fontSize: 11, color: colors.faint, textAlign: 'center', marginTop: 28 },
+
+  topBar: {
+    position: 'absolute', top: 0, left: 0, right: 0,
+    flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 8,
   },
-  coverFallbackContainer: {
-    backgroundColor: ELV,
-    alignItems: 'center',
-    justifyContent: 'center',
+  topBarBg: { backgroundColor: colors.background, borderBottomWidth: 1, borderBottomColor: colors.border },
+  roundBtn: { backgroundColor: 'rgba(13,13,14,0.55)' },
+  topTitle: { flex: 1, fontFamily: fonts.heading, fontSize: 16, color: colors.text, textAlign: 'center' },
+
+  checkoutHeader: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.border,
   },
-
-  meta:    { paddingHorizontal: 24 },
-  title:   { color: TEXT, fontSize: 22, fontFamily: 'Georgia', textAlign: 'center', marginBottom: 6 },
-  author:  { color: MUTED, fontSize: 15, textAlign: 'center', marginBottom: 14 },
-
-  subjectRow:    { flexDirection: 'row', flexWrap: 'wrap', gap: 6, justifyContent: 'center', marginBottom: 16 },
-  subjectTag:    { backgroundColor: ELV, borderWidth: 1, borderColor: BORDER, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
-  subjectTagText:{ color: MUTED, fontSize: 11 },
-
-  priceRow:       { alignItems: 'center', marginBottom: 16 },
-  priceBadgeFree: { backgroundColor: 'rgba(93,187,138,0.15)', borderWidth: 1, borderColor: GREEN, borderRadius: 999, paddingHorizontal: 16, paddingVertical: 6 },
-  priceBadgePaid: { backgroundColor: 'rgba(232,168,56,0.15)', borderWidth: 1, borderColor: ACCENT, borderRadius: 999, paddingHorizontal: 16, paddingVertical: 6 },
-  priceText:      { color: TEXT, fontSize: 13, fontWeight: '700' },
-
-  descBox:         { backgroundColor: CARD, borderRadius: 14, borderWidth: 1, borderColor: BORDER, padding: 16, marginBottom: 24, minHeight: 80 },
-  desc:            { color: LIGHT, fontSize: 14, lineHeight: 22 },
-  descEmpty:       { color: MUTED, fontSize: 13, fontStyle: 'italic' },
-  descLoading:     { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  descLoadingText: { color: MUTED, fontSize: 13 },
-
-  ctaArea:       { paddingHorizontal: 24 },
-  ctaBtn:        { backgroundColor: ACCENT, borderRadius: 14, paddingVertical: 16, alignItems: 'center' },
-  ctaBtnDisabled:{ opacity: 0.5 },
-  ctaBtnText:    { color: BG, fontWeight: '700', fontSize: 15 },
-  ctaBtnOwned:   { backgroundColor: '#2D6B4F' },
-  ctaDisclaimer: { color: MUTED, fontSize: 11, textAlign: 'center', marginTop: 10 },
-
-  checkoutHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: BORDER },
 })

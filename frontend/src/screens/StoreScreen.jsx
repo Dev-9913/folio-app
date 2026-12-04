@@ -1,502 +1,434 @@
-import React, { useState, useCallback, useMemo } from 'react'
+import React, { useState, useCallback, useMemo, useEffect } from 'react'
 import {
-  View, Text, TextInput, FlatList, TouchableOpacity,
-  Image, ActivityIndicator, ScrollView, StyleSheet,
+  View, Text, FlatList, ScrollView, StyleSheet, useWindowDimensions, ActivityIndicator, Pressable, Keyboard,
 } from 'react-native'
-import { SafeAreaView }     from 'react-native-safe-area-context'
-import { useNavigation }    from '@react-navigation/native'
+import { SafeAreaView } from 'react-native-safe-area-context'
+import { useNavigation } from '@react-navigation/native'
+import { Feather } from '@expo/vector-icons'
+import AsyncStorage from '@react-native-async-storage/async-storage'
 import {
   useStoreFeatured, useStoreBooks,
   useStoreSubjects, useCatalogStatus,
 } from '../hooks/useStore'
-
-// ── DESIGN SYSTEM CONSTANTS ──────────────────────────────────────────────────
-const ACCENT  = '#E8A838'
-const BG      = '#0F0E0C'
-const CARD    = '#1A1916'
-const ELV     = '#242220'
-const BORDER  = '#2E2C28'
-const TEXT    = '#F0EBE1'
-const MUTED   = '#8A8070'
-const LIGHT   = '#C8BFB0'
-const GREEN   = '#5DBB8A'
-
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+import { colors, fonts, type, radius, shadow, coverUrl } from '../theme'
+import {
+  PressableScale, Chip, SearchField, Sheet, Button, BookCover, SectionHeader,
+  EmptyState, Skeleton, IconButton,
+} from '../components/ui'
 
 const SORT_OPTIONS = [
   { label: 'A–Z',     value: 'title'   },
   { label: 'Popular', value: 'popular' },
   { label: 'Newest',  value: 'newest'  },
 ]
+const RECENT_KEY = 'folio_recent_searches'
+// Normalise a query: trim, collapse spaces, drop punctuation and accents so
+// "Pride & Prejudice" and "pride prejudice" hit the same results.
+const stripAccents = (q) => { try { return q.normalize('NFKD').replace(/[\u0300-\u036f]/g, '') } catch { return q } }
+const normalizeQuery = (q) =>
+  stripAccents(q).replace(/[.,!?;:"“”‘’()[\]{}&/\_*+#@]/g, ' ').replace(/\s+/g, ' ').trim()
+const PRICE_OPTIONS = [
+  { label: 'All',  value: ''      },
+  { label: 'Free', value: 'false' },
+  { label: 'Paid', value: 'true'  },
+]
 
-// ── EDGE CDN PROXY HELPER ────────────────────────────────────────────────────
-function getOptimizedCoverUrl(rawUrl, width = 300) {
-  if (!rawUrl) return null;
-  const cleanUrl = rawUrl.replace(/^https?:\/\//, '');
-  return `https://wsrv.nl/?url=${encodeURIComponent(cleanUrl)}&w=${width}&output=webp&q=80&il`;
-}
-
-// ── HIGH-PERFORMANCE HIGH-AVAILABILITY IMAGE LAYER ──────────────────────────
-const OptimizedCover = React.memo(({ url, style }) => {
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(false)
-
-  const imageSource = useMemo(() => ({
-    uri: url,
-    cache: 'force-cache', 
-    headers: {
-      'User-Agent': BROWSER_UA,
-      'Referer': 'https://standardebooks.org/'
-    }
-  }), [url])
-
-  if (!url || error) {
-    return (
-      <View style={[style, s.coverFallbackContainer]}>
-        <Text style={{ fontSize: 24 }}>📖</Text>
-      </View>
-    )
-  }
-
+// ── Price badge on covers ─────────────────────────────────────────────────────
+function PriceBadge({ book }) {
   return (
-    <View style={style}>
-      <Image 
-        source={imageSource}
-        style={StyleSheet.absoluteFill} 
-        resizeMode="cover"
-        fadeDuration={150}
-        onLoadStart={() => setLoading(true)}
-        onLoadEnd={() => setLoading(false)}
-        onError={() => {
-          setLoading(false)
-          setError(true)
-        }}
-      />
-      {loading && (
-        <View style={[StyleSheet.absoluteFill, s.coverSpinner]}>
-          <ActivityIndicator size="small" color={ACCENT} />
-        </View>
-      )}
+    <View style={[st.badge, book.isPaid ? st.badgePaid : st.badgeFree]}>
+      <Text style={[st.badgeText, book.isPaid && { color: colors.onPrimary }]}>
+        {book.isPaid ? `₹${(book.price ?? 0) / 100}` : 'FREE'}
+      </Text>
     </View>
   )
-})
+}
 
-// ── MEMOIZED LIST ITERATOR CARDS ─────────────────────────────────────────────
-const BookCard = React.memo(({ book, onPress, width = 120 }) => {
-  return (
-    <TouchableOpacity 
-      onPress={() => onPress(book)} 
-      activeOpacity={0.75}
-      style={[s.card, { width }]}
+const StoreCard = React.memo(({ book, onPress, width }) => (
+  <PressableScale onPress={() => onPress(book)} style={{ width }} accessibilityLabel={`${book.title} by ${book.author}`}>
+    <BookCover
+      uri={coverUrl(book.coverUrl, Math.round(width * 2.2))}
+      title={book.title}
+      author={book.author}
+      width={width}
+      color={colors.card}
+      style={shadow.card}
     >
-      <View style={[s.cardCover, { width, height: width * 1.5 }]}>
-        <OptimizedCover url={getOptimizedCoverUrl(book.coverUrl, 300)} style={StyleSheet.absoluteFill} />
-        <View style={book.isPaid ? s.paidBadge : s.freeBadge}>
-          <Text style={s.badgeText}>{book.isPaid ? `₹${book.price / 100}` : 'FREE'}</Text>
-        </View>
-      </View>
-      <Text style={s.cardTitle} numberOfLines={2}>{book.title}</Text>
-      <Text style={s.cardAuthor} numberOfLines={1}>{book.author}</Text>
-    </TouchableOpacity>
-  )
-})
+      <PriceBadge book={book} />
+    </BookCover>
+    <Text style={st.cardTitle} numberOfLines={2}>{book.title}</Text>
+    <Text style={st.cardAuthor} numberOfLines={1}>{book.author}</Text>
+  </PressableScale>
+))
 
-const GridCard = React.memo(({ book, onPress }) => {
-  return (
-    <TouchableOpacity 
-      onPress={() => onPress(book)} 
-      activeOpacity={0.75} 
-      style={s.gridCard}
-    >
-      <View style={s.gridCover}>
-        <OptimizedCover url={getOptimizedCoverUrl(book.coverUrl, 350)} style={StyleSheet.absoluteFill} />
-        <View style={book.isPaid ? s.paidBadge : s.freeBadge}>
-          <Text style={s.badgeText}>{book.isPaid ? `₹${book.price / 100}` : 'FREE'}</Text>
-        </View>
-      </View>
-      <Text style={s.gridTitle} numberOfLines={2}>{book.title}</Text>
-      <Text style={s.gridAuthor} numberOfLines={1}>{book.author}</Text>
-    </TouchableOpacity>
-  )
-})
-
-// ── HORIZONTAL CAROUSEL COMPONENTS ───────────────────────────────────────────
-const SectionRow = React.memo(({ title, books, isLoading, onBookPress }) => {
-  const renderItem = useCallback(({ item }) => (
-    <BookCard book={item} onPress={onBookPress} />
-  ), [onBookPress])
-
-  const keyExtractor = useCallback(b => b.id, [])
-
+// ── Horizontal shelf row ──────────────────────────────────────────────────────
+const SectionRow = React.memo(({ title, icon, books, isLoading, onBookPress, onSeeAll, cardW }) => {
+  const renderItem = useCallback(({ item }) => <StoreCard book={item} onPress={onBookPress} width={cardW} />, [onBookPress, cardW])
   if (!isLoading && (!books || books.length === 0)) return null
-
   return (
-    <View style={s.sectionWrap}>
-      <Text style={s.sectionTitle}>{title}</Text>
+    <View style={{ marginTop: 26 }}>
+      <SectionHeader
+        title={title}
+        icon={icon ? <Feather name={icon} size={17} color={colors.primary} /> : null}
+        right={onSeeAll ? 'See all' : null}
+        onRightPress={onSeeAll}
+      />
       {isLoading ? (
-        <ActivityIndicator color={ACCENT} style={s.rowLoader} />
+        <View style={{ flexDirection: 'row', gap: 14, paddingHorizontal: 20 }}>
+          {[0, 1, 2].map((i) => <Skeleton key={i} width={cardW} height={cardW * 1.5} />)}
+        </View>
       ) : (
         <FlatList
           data={books}
-          keyExtractor={keyExtractor}
+          keyExtractor={(b) => b.id}
           horizontal
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={s.carouselContent}
+          contentContainerStyle={{ paddingHorizontal: 20, gap: 14 }}
           renderItem={renderItem}
           initialNumToRender={4}
           maxToRenderPerBatch={4}
           windowSize={3}
-          removeClippedSubviews={true}
+          removeClippedSubviews
         />
       )}
     </View>
   )
 })
 
-const GenreRow = React.memo(({ subject, onBookPress }) => {
+const GenreRow = React.memo(({ subject, onBookPress, onSeeAll, cardW }) => {
   const { data, isLoading } = useStoreBooks({ subject, sort: 'popular', page: 1 })
   return (
-    <SectionRow
-      title={subject}
-      books={data?.results}
-      isLoading={isLoading}
-      onBookPress={onBookPress}
-    />
+    <SectionRow title={subject} books={data?.results} isLoading={isLoading} onBookPress={onBookPress} onSeeAll={onSeeAll} cardW={cardW} />
   )
 })
 
-// ── MAIN CORE STORE MODULE ───────────────────────────────────────────────────
+// ── Store ─────────────────────────────────────────────────────────────────────
 export default function StoreScreen() {
   const nav = useNavigation()
+  const { width } = useWindowDimensions()
 
   const [searchInput, setSearchInput] = useState('')
   const [search,      setSearch]      = useState('')
   const [activeGenre, setActiveGenre] = useState('')
   const [paidFilter,  setPaidFilter]  = useState('')
   const [sort,        setSort]        = useState('title')
+  const [browseAll,   setBrowseAll]   = useState(false) // "See all" without other filters
   const [page,        setPage]        = useState(1)
-  const [showSort,    setShowSort]    = useState(false)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [searchFocused, setSearchFocused] = useState(false)
+  const [recent, setRecent] = useState([])
+  // Draft values while the filter sheet is open
+  const [draft, setDraft] = useState({ paid: '', sort: 'title', genre: '' })
 
   const { data: featured,    isLoading: featuredLoading } = useStoreFeatured()
-  const { data: subjects,    isLoading: subjectsLoading } = useStoreSubjects()
+  const { data: subjects }                                = useStoreSubjects()
   const { data: catalogStatus }                           = useCatalogStatus()
 
-  const isFiltering = search.length > 0 || !!activeGenre || !!paidFilter
+  const isFiltering = search.length > 0 || !!activeGenre || !!paidFilter || browseAll
   const { data: filteredData, isLoading: filterLoading, isFetching } = useStoreBooks({
     search, page, subject: activeGenre, isPaid: paidFilter, sort,
   })
 
-  const top4Genres = useMemo(() => {
-    return (subjects || []).slice(0, 4).map(s => s.name)
-  }, [subjects])
+  const top4Genres = useMemo(() => (subjects || []).slice(0, 4).map((s) => s.name), [subjects])
+  const activeFilterCount = (activeGenre ? 1 : 0) + (paidFilter ? 1 : 0) + (sort !== 'title' ? 1 : 0)
 
-  const handleSearch = useCallback(() => {
-    setPage(1)
-    setSearch(searchInput.trim())
+  // Recent searches (persisted)
+  useEffect(() => {
+    AsyncStorage.getItem(RECENT_KEY).then((v) => v && setRecent(JSON.parse(v))).catch(() => {})
+  }, [])
+  const remember = useCallback((q) => {
+    if (q.length < 2) return
+    setRecent((prev) => {
+      const next = [q, ...prev.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 6)
+      AsyncStorage.setItem(RECENT_KEY, JSON.stringify(next)).catch(() => {})
+      return next
+    })
+  }, [])
+  const clearRecent = () => { setRecent([]); AsyncStorage.removeItem(RECENT_KEY).catch(() => {}) }
+
+  // Search as you type (debounced; 2+ characters)
+  useEffect(() => {
+    const q = normalizeQuery(searchInput)
+    if (q.length === 1) return
+    const t = setTimeout(() => { setPage(1); setSearch(q) }, 350)
+    return () => clearTimeout(t)
   }, [searchInput])
 
-  const handleClearSearch = useCallback(() => {
-    setSearchInput('')
-    setSearch('')
-    setPage(1)
-  }, [])
+  const GUTTER = 14
+  const gridW = Math.floor((Math.min(width, 640) - 40 - GUTTER * 2) / 3)
 
-  const handleGenreChip = useCallback((genre) => {
-    setActiveGenre(prev => prev === genre ? '' : genre)
-    setPage(1)
-  }, [])
-
-  const handlePaidToggle = useCallback((val) => {
-    setPaidFilter(prev => prev === val ? '' : val)
-    setPage(1)
-  }, [])
-
+  const handleSearch = useCallback(() => {
+    const q = normalizeQuery(searchInput)
+    setPage(1); setSearch(q); remember(q); Keyboard.dismiss()
+  }, [searchInput, remember])
+  const handleClearSearch = useCallback(() => { setSearchInput(''); setSearch(''); setPage(1) }, [])
+  const pickRecent = (q) => { setSearchInput(q); setSearch(q); setPage(1); remember(q); Keyboard.dismiss() }
   const handleBookPress = useCallback((book) => {
+    if (search) remember(search) // a query that led to a tap is worth keeping
     nav.navigate('StoreBookDetail', { book })
-  }, [nav])
+  }, [nav, search, remember])
+
+  const seeAll = useCallback((opts) => {
+    setSort(opts.sort ?? 'popular')
+    if (opts.genre) setActiveGenre(opts.genre)
+    setBrowseAll(true)
+    setPage(1)
+  }, [])
 
   const handleClearAll = useCallback(() => {
     setSearchInput(''); setSearch('')
     setActiveGenre(''); setPaidFilter('')
-    setSort('title');   setPage(1)
+    setSort('title');   setPage(1); setBrowseAll(false)
   }, [])
 
-  const renderGridItem = useCallback(({ item }) => (
-    <GridCard book={item} onPress={handleBookPress} />
-  ), [handleBookPress])
+  const openFilters = () => { setDraft({ paid: paidFilter, sort, genre: activeGenre }); setFiltersOpen(true) }
+  const applyFilters = () => {
+    setPaidFilter(draft.paid); setSort(draft.sort); setActiveGenre(draft.genre); setPage(1)
+    setBrowseAll(draft.sort !== 'title' && !draft.paid && !draft.genre)
+    setFiltersOpen(false)
+  }
+  const removeFilter = (key) => {
+    setPage(1)
+    if (key === 'search') handleClearSearch()
+    if (key === 'genre') setActiveGenre('')
+    if (key === 'paid') setPaidFilter('')
+    if (key === 'sort') { setSort('title'); setBrowseAll(false) }
+  }
+  const activePills = [
+    search && { key: 'search', label: `“${search}”` },
+    activeGenre && { key: 'genre', label: activeGenre },
+    paidFilter && { key: 'paid', label: paidFilter === 'true' ? 'Paid' : 'Free' },
+    sort !== 'title' && { key: 'sort', label: SORT_OPTIONS.find((o) => o.value === sort)?.label },
+  ].filter(Boolean)
+  const draftChanged = draft.paid !== paidFilter || draft.sort !== sort || draft.genre !== activeGenre
 
-  const gridKeyExtractor = useCallback(b => b.id, [])
+  const totalPages = Math.max(1, Math.ceil((filteredData?.total ?? 0) / 20))
 
-  // ── SEEDING LAYOUT FALLBACK ──
+  // ── Catalog still being built on the server ──
   if (catalogStatus && !catalogStatus.seeded) {
     return (
-      <SafeAreaView style={s.root}>
-        <View style={s.header}>
-          <Text style={s.headerTitle}>Book Store</Text>
-        </View>
-        <View style={s.seedingState}>
-          <ActivityIndicator color={ACCENT} size="large" />
-          <Text style={s.seedingTitle}>Building the catalog…</Text>
-          <Text style={s.seedingSubtitle}>
-            Scraping 1,400+ books from Standard Ebooks.{'\n'}
-            This only happens once. Check back in ~30 seconds.
-          </Text>
-        </View>
+      <SafeAreaView style={st.root} edges={['top']}>
+        <View style={st.header}><Text style={type.h1}>Book Store</Text></View>
+        <EmptyState
+          icon="loader"
+          title="Building the catalog…"
+          subtitle={'Fetching 1,400+ books from Standard Ebooks.\nThis happens once — check back in about 30 seconds.'}
+          style={{ flex: 1, justifyContent: 'center' }}
+        />
       </SafeAreaView>
     )
   }
 
   return (
-    <SafeAreaView style={s.root}>
-      <View style={s.header}>
-        <Text style={s.headerTitle}>Book Store</Text>
-        <Text style={s.headerSub}>
+    <SafeAreaView style={st.root} edges={['top']}>
+      <View style={st.header}>
+        <Text style={type.h1}>Book Store</Text>
+        <Text style={[type.caption, { marginTop: 3 }]}>
           {catalogStatus?.bookCount
             ? `${catalogStatus.bookCount.toLocaleString()} books · Standard Ebooks`
             : 'Standard Ebooks'}
         </Text>
       </View>
 
-      {/* ── SEARCH ENGINE BLOCK ── */}
-      <View style={s.searchRow}>
-        <View style={s.searchBox}>
-          <Text style={s.searchIcon}>🔍</Text>
-          <TextInput
-            style={s.searchInput}
-            placeholder="Search by title or author…"
-            placeholderTextColor={MUTED}
-            value={searchInput}
-            onChangeText={setSearchInput}
-            onSubmitEditing={handleSearch}
-            returnKeyType="search"
-            autoCorrect={false}
-          />
-          {searchInput.length > 0 && (
-            <TouchableOpacity onPress={handleClearSearch} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-              <Text style={{ color: MUTED, fontSize: 14 }}>✕</Text>
-            </TouchableOpacity>
+      {/* Search + filters */}
+      <View style={st.searchRow}>
+        <SearchField
+          value={searchInput}
+          onChangeText={setSearchInput}
+          onSubmit={handleSearch}
+          onClear={handleClearSearch}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
+          placeholder="Title or author"
+          style={{ flex: 1 }}
+          right={isFetching && search ? <ActivityIndicator size="small" color={colors.primary} /> : null}
+        />
+        <PressableScale onPress={openFilters} style={st.filterBtn} scaleTo={0.9} haptics accessibilityLabel="Filters and sort">
+          <Feather name="sliders" size={18} color={colors.onPrimary} />
+          {activeFilterCount > 0 && (
+            <View style={st.filterCount}><Text style={st.filterCountText}>{activeFilterCount}</Text></View>
           )}
-        </View>
-        <TouchableOpacity style={s.searchBtn} onPress={handleSearch}>
-          <Text style={s.searchBtnText}>Go</Text>
-        </TouchableOpacity>
+        </PressableScale>
       </View>
 
-      {/* ── FILTER & CONTROL ENGINE ── */}
-      <View style={s.filterRow}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.chipsRow}>
-          {(subjects || []).map(({ name }) => (
-            <TouchableOpacity key={name}
-              style={[s.chip, activeGenre === name && s.chipActive]}
-              onPress={() => handleGenreChip(name)}>
-              <Text style={[s.chipText, activeGenre === name && s.chipTextActive]}>
-                {name}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-
-        <View style={s.filterControls}>
-          <TouchableOpacity
-            style={[s.toggleBtn, paidFilter === 'false' && s.toggleActive]}
-            onPress={() => handlePaidToggle('false')}>
-            <Text style={[s.toggleText, paidFilter === 'false' && s.toggleTextActive]}>Free</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[s.toggleBtn, paidFilter === 'true' && s.toggleActive]}
-            onPress={() => handlePaidToggle('true')}>
-            <Text style={[s.toggleText, paidFilter === 'true' && s.toggleTextActive]}>Paid</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={s.sortBtn} onPress={() => setShowSort(v => !v)}>
-            <Text style={s.sortBtnText}>
-              {SORT_OPTIONS.find(o => o.value === sort)?.label ?? 'Sort'} ▾
-            </Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      {showSort && (
-        <View style={s.sortDropdown}>
-          {SORT_OPTIONS.map(opt => (
-            <TouchableOpacity key={opt.value}
-              style={[s.sortOption, sort === opt.value && s.sortOptionActive]}
-              onPress={() => { setSort(opt.value); setPage(1); setShowSort(false) }}>
-              <Text style={[s.sortOptionText, sort === opt.value && { color: ACCENT }]}>
-                {opt.label}
-              </Text>
-            </TouchableOpacity>
+      {/* Recent searches while the field is focused and empty */}
+      {searchFocused && !searchInput && recent.length > 0 && (
+        <View style={st.recentBox}>
+          <View style={st.recentHead}>
+            <Text style={type.micro}>Recent searches</Text>
+            <Pressable onPress={clearRecent} hitSlop={8}><Text style={st.clear}>Clear</Text></Pressable>
+          </View>
+          {recent.map((q) => (
+            <Pressable key={q} onPress={() => pickRecent(q)} style={({ pressed }) => [st.recentRow, pressed && { opacity: 0.6 }]}>
+              <Feather name="clock" size={14} color={colors.faint} />
+              <Text style={st.recentText} numberOfLines={1}>{q}</Text>
+              <Feather name="arrow-up-left" size={14} color={colors.faint} />
+            </Pressable>
           ))}
         </View>
       )}
 
+      {/* Applied filters — tap × to remove one */}
       {isFiltering && (
-        <View style={s.activeFilters}>
-          <Text style={s.activeFiltersText}>
-            {[search && `"${search}"`, activeGenre, paidFilter === 'true' ? 'Paid' : paidFilter === 'false' ? 'Free' : '']
-              .filter(Boolean).join(' · ')}
-            {filteredData ? ` · ${filteredData.total} results` : ''}
-          </Text>
-          <TouchableOpacity onPress={handleClearAll}>
-            <Text style={s.clearFilters}>Clear all</Text>
-          </TouchableOpacity>
+        <View style={st.activeFilters}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, paddingRight: 8 }} style={{ flex: 1 }}>
+            {activePills.map((p) => (
+              <PressableScale key={p.key} onPress={() => removeFilter(p.key)} style={st.pill} scaleTo={0.94} accessibilityLabel={`Remove ${p.label}`}>
+                <Text style={st.pillText} numberOfLines={1}>{p.label}</Text>
+                <Feather name="x" size={12} color={colors.primary} />
+              </PressableScale>
+            ))}
+          </ScrollView>
+          <PressableScale onPress={handleClearAll} hitSlop={8}>
+            <Text style={st.clear}>Clear</Text>
+          </PressableScale>
         </View>
       )}
+      {isFiltering && filteredData && (
+        <Text style={st.resultCount}>{filteredData.total.toLocaleString()} {filteredData.total === 1 ? 'book' : 'books'}</Text>
+      )}
 
-      {/* ── VIEW LAYER CONDITIONAL RENDERING ── */}
       {!isFiltering ? (
-        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 120 }}>
           <SectionRow
-            title="⭐ Top Picks"
-            books={featured?.topPicks}
-            isLoading={featuredLoading}
-            onBookPress={handleBookPress}
+            title="Top Picks" icon="star"
+            books={featured?.topPicks} isLoading={featuredLoading}
+            onBookPress={handleBookPress} onSeeAll={() => seeAll({ sort: 'popular' })} cardW={gridW}
           />
           <SectionRow
-            title="✨ New Releases"
-            books={featured?.newReleases}
-            isLoading={featuredLoading}
-            onBookPress={handleBookPress}
+            title="New Releases" icon="zap"
+            books={featured?.newReleases} isLoading={featuredLoading}
+            onBookPress={handleBookPress} onSeeAll={() => seeAll({ sort: 'newest' })} cardW={gridW}
           />
-          {top4Genres.map(genre => (
-            <GenreRow key={genre} subject={genre} onBookPress={handleBookPress} />
+          {top4Genres.map((genre) => (
+            <GenreRow key={genre} subject={genre} onBookPress={handleBookPress} onSeeAll={() => seeAll({ sort: 'popular', genre })} cardW={gridW} />
           ))}
         </ScrollView>
+      ) : filterLoading || (isFetching && !filteredData) ? (
+        <View style={{ padding: 20, flexDirection: 'row', flexWrap: 'wrap', gap: GUTTER }}>
+          {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} width={gridW} height={gridW * 1.5} />)}
+        </View>
       ) : (
-        <>
-          {filterLoading || isFetching ? (
-            <View style={s.center}><ActivityIndicator color={ACCENT} size="large" /></View>
-          ) : (
-            <FlatList
-              data={filteredData?.results ?? []}
-              keyExtractor={gridKeyExtractor}
-              numColumns={2}
-              columnWrapperStyle={s.gridRow}
-              contentContainerStyle={s.gridContent}
-              showsVerticalScrollIndicator={false}
-              renderItem={renderGridItem}
-              initialNumToRender={6}
-              maxToRenderPerBatch={6}
-              windowSize={5}
-              removeClippedSubviews={true}
-              ListEmptyComponent={() => (
-                <View style={s.center}>
-                  <Text style={{ fontSize: 40, marginBottom: 12 }}>📭</Text>
-                  <Text style={{ color: MUTED, fontSize: 14 }}>No books found</Text>
+        <FlatList
+          data={filteredData?.results ?? []}
+          keyExtractor={(b) => b.id}
+          numColumns={3}
+          columnWrapperStyle={{ gap: GUTTER, paddingHorizontal: 20 }}
+          contentContainerStyle={{ paddingTop: 8, paddingBottom: 120, gap: 20 }}
+          showsVerticalScrollIndicator={false}
+          renderItem={({ item }) => <StoreCard book={item} onPress={handleBookPress} width={gridW} />}
+          initialNumToRender={9}
+          maxToRenderPerBatch={9}
+          windowSize={5}
+          removeClippedSubviews
+          ListEmptyComponent={
+            <EmptyState icon="search" title="No books found" subtitle="Try a different search or clear the filters." />
+          }
+          ListFooterComponent={
+            filteredData?.results?.length > 0 ? (
+              <View style={st.pagination}>
+                <IconButton name="chevron-left" variant="filled" disabled={page === 1} onPress={() => setPage((p) => Math.max(1, p - 1))} accessibilityLabel="Previous page" />
+                <View style={{ alignItems: 'center' }}>
+                  <Text style={type.label}>Page {page} of {totalPages}</Text>
+                  {isFetching && <ActivityIndicator size="small" color={colors.primary} style={{ marginTop: 4 }} />}
                 </View>
-              )}
-              ListFooterComponent={() => filteredData?.results?.length > 0 ? (
-                <View style={s.pagination}>
-                  <TouchableOpacity
-                    style={[s.pageBtn, page === 1 && s.pageBtnOff]}
-                    onPress={() => setPage(p => Math.max(1, p - 1))}
-                    disabled={page === 1}>
-                    <Text style={[s.pageBtnText, page === 1 && { opacity: 0.3 }]}>← Prev</Text>
-                  </TouchableOpacity>
-                  <Text style={s.pageNum}>Page {page} of {Math.ceil((filteredData?.total ?? 0) / 20)}</Text>
-                  <TouchableOpacity
-                    style={[s.pageBtn, !filteredData?.hasNext && s.pageBtnOff]}
-                    onPress={() => setPage(p => p + 1)}
-                    disabled={!filteredData?.hasNext}>
-                    <Text style={[s.pageBtnText, !filteredData?.hasNext && { opacity: 0.3 }]}>Next →</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : null}
-            />
-          )}
-        </>
+                <IconButton name="chevron-right" variant="filled" disabled={!filteredData?.hasNext} onPress={() => setPage((p) => p + 1)} accessibilityLabel="Next page" />
+              </View>
+            ) : null
+          }
+        />
       )}
+
+      {/* Filters sheet — nothing changes until Apply */}
+      <Sheet
+        visible={filtersOpen}
+        onClose={() => setFiltersOpen(false)}
+        title="Filter & sort"
+        right={
+          <Pressable onPress={() => setDraft({ paid: '', sort: 'title', genre: '' })} hitSlop={8}>
+            <Text style={st.clear}>Reset</Text>
+          </Pressable>
+        }
+      >
+        <ScrollView style={{ flexShrink: 1 }} showsVerticalScrollIndicator={false}>
+          <Text style={[type.micro, { marginBottom: 10 }]}>Sort by</Text>
+          <View style={st.optionRow}>
+            {SORT_OPTIONS.map((o) => (
+              <Chip key={o.value} label={o.label} active={draft.sort === o.value} onPress={() => setDraft((d) => ({ ...d, sort: o.value }))} />
+            ))}
+          </View>
+          <Text style={[type.micro, { marginTop: 20, marginBottom: 10 }]}>Price</Text>
+          <View style={st.optionRow}>
+            {PRICE_OPTIONS.map((o) => (
+              <Chip key={o.label} label={o.label} active={draft.paid === o.value} onPress={() => setDraft((d) => ({ ...d, paid: o.value }))} />
+            ))}
+          </View>
+          <Text style={[type.micro, { marginTop: 20, marginBottom: 10 }]}>Genre</Text>
+          <View style={[st.optionRow, { paddingBottom: 8 }]}>
+            <Chip label="Any" active={!draft.genre} onPress={() => setDraft((d) => ({ ...d, genre: '' }))} />
+            {(subjects || []).map(({ name }) => (
+              <Chip
+                key={name}
+                label={name}
+                active={draft.genre === name}
+                onPress={() => setDraft((d) => ({ ...d, genre: d.genre === name ? '' : name }))}
+              />
+            ))}
+          </View>
+        </ScrollView>
+        <View style={st.sheetFooter}>
+          <Button title="Cancel" variant="secondary" style={{ flex: 1 }} onPress={() => setFiltersOpen(false)} />
+          <Button title={draftChanged ? 'Apply filters' : 'Done'} icon="check" style={{ flex: 2 }} onPress={applyFilters} />
+        </View>
+      </Sheet>
     </SafeAreaView>
   )
 }
 
-// ── OPTIMIZED APPLICATION STYLE DEFINITION ──────────────────────────────────
-const s = StyleSheet.create({
-  root:   { flex: 1, backgroundColor: BG },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 60 },
+const st = StyleSheet.create({
+  root:   { flex: 1, backgroundColor: colors.background },
+  header: { paddingHorizontal: 20, paddingTop: 10, paddingBottom: 14 },
 
-  header:    { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 },
-  headerTitle: { color: TEXT, fontSize: 22, fontFamily: 'Georgia' },
-  headerSub:   { color: MUTED, fontSize: 11, marginTop: 2 },
-
-  seedingState:    { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 40 },
-  seedingTitle:    { color: TEXT, fontSize: 18, fontFamily: 'Georgia', marginTop: 20, marginBottom: 8 },
-  seedingSubtitle: { color: MUTED, fontSize: 13, textAlign: 'center', lineHeight: 20 },
-
-  searchRow: { flexDirection: 'row', paddingHorizontal: 16, paddingVertical: 8, gap: 8 },
-  searchBox: {
-    flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8,
-    backgroundColor: CARD, borderWidth: 1, borderColor: BORDER,
-    borderRadius: 12, paddingHorizontal: 12,
+  searchRow: { flexDirection: 'row', gap: 10, paddingHorizontal: 20, alignItems: 'center' },
+  filterBtn: {
+    width: 48, height: 48, borderRadius: radius.md, backgroundColor: colors.primary,
+    alignItems: 'center', justifyContent: 'center',
   },
-  searchIcon:    { fontSize: 14 },
-  searchInput:   { flex: 1, color: TEXT, fontSize: 14, paddingVertical: 10 },
-  searchBtn:     { backgroundColor: ACCENT, borderRadius: 12, paddingHorizontal: 16, paddingVertical: 10 },
-  searchBtnText: { color: BG, fontWeight: '700', fontSize: 13 },
-
-  filterRow:     { paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: BORDER },
-  chipsRow:      { paddingHorizontal: 16, paddingVertical: 6, gap: 8 },
-  chip:          { backgroundColor: ELV, borderWidth: 1, borderColor: BORDER, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 5 },
-  chipActive:    { backgroundColor: ACCENT, borderColor: ACCENT },
-  chipText:      { color: LIGHT, fontSize: 12 },
-  chipTextActive:{ color: BG, fontWeight: '700' },
-
-  filterControls: { flexDirection: 'row', paddingHorizontal: 16, paddingVertical: 4, gap: 8, alignItems: 'center' },
-  toggleBtn:      { backgroundColor: ELV, borderWidth: 1, borderColor: BORDER, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 5 },
-  toggleActive:   { backgroundColor: 'rgba(232,168,56,0.15)', borderColor: ACCENT },
-  toggleText:     { color: LIGHT, fontSize: 12 },
-  toggleTextActive:{ color: ACCENT, fontWeight: '700' },
-  sortBtn:        { marginLeft: 'auto', backgroundColor: ELV, borderWidth: 1, borderColor: BORDER, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 5 },
-  sortBtnText:    { color: LIGHT, fontSize: 12 },
-
-  sortDropdown: {
-    position: 'absolute', top: 148, right: 16, zIndex: 99,
-    backgroundColor: CARD, borderWidth: 1, borderColor: BORDER,
-    borderRadius: 12, overflow: 'hidden',
+  filterCount: {
+    position: 'absolute', top: -5, right: -5, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4,
+    backgroundColor: colors.text, alignItems: 'center', justifyContent: 'center',
   },
-  sortOption:       { paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: BORDER },
-  sortOptionActive: { backgroundColor: ELV },
-  sortOptionText:   { color: LIGHT, fontSize: 13 },
+  filterCountText: { fontFamily: fonts.bold, fontSize: 10, color: colors.background },
 
-  activeFilters:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 6 },
-  activeFiltersText: { color: MUTED, fontSize: 11, flex: 1 },
-  clearFilters:      { color: ACCENT, fontSize: 11, fontWeight: '600' },
-
-  sectionWrap:    { marginTop: 20 },
-  sectionTitle:   { color: TEXT, fontSize: 15, fontFamily: 'Georgia', paddingHorizontal: 20, marginBottom: 10 },
-  carouselContent:{ paddingHorizontal: 16, gap: 12 },
-  rowLoader:      { marginLeft: 20, marginTop: 8, alignSelf: 'flex-start' },
-
-  card:        { marginRight: 4 },
-  cardCover:   { borderRadius: 10, backgroundColor: ELV, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', marginBottom: 6 },
-  cardTitle:   { color: LIGHT, fontSize: 11, lineHeight: 15, fontWeight: '500' },
-  cardAuthor:  { color: MUTED, fontSize: 10, marginTop: 2 },
-
-  freeBadge: { position: 'absolute', bottom: 6, right: 6, backgroundColor: 'rgba(93,187,138,0.9)', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 2 },
-  paidBadge: { position: 'absolute', bottom: 6, right: 6, backgroundColor: 'rgba(232,168,56,0.9)', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 2 },
-  badgeText: { color: '#fff', fontSize: 9, fontWeight: '800' },
-
-  gridContent:     { paddingHorizontal: 12, paddingVertical: 12, paddingBottom: 40 },
-  gridRow:         { justifyContent: 'space-between', marginBottom: 16 },
-  gridCard:        { width: '48%' },
-  gridCover:       { aspectRatio: 2/3, borderRadius: 10, backgroundColor: ELV, overflow: 'hidden', marginBottom: 6 },
-  
-  coverSpinner: {
-    backgroundColor: 'rgba(26,25,22,0.4)',
-    alignItems: 'center',
-    justifyContent: 'center',
+  activeFilters: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 20, paddingTop: 12 },
+  pill: {
+    flexDirection: 'row', alignItems: 'center', gap: 6, height: 30, paddingHorizontal: 12,
+    borderRadius: radius.pill, backgroundColor: colors.primaryDim, borderWidth: 1, borderColor: colors.primaryLine,
   },
-  coverFallbackContainer: {
-    backgroundColor: ELV,
-    alignItems: 'center',
-    justifyContent: 'center',
+  pillText: { fontFamily: fonts.medium, color: colors.primary, fontSize: 12, maxWidth: 160 },
+  resultCount: { fontFamily: fonts.body, color: colors.muted, fontSize: 12, paddingHorizontal: 20, paddingTop: 10, paddingBottom: 2 },
+  clear: { fontFamily: fonts.semibold, color: colors.primary, fontSize: 13 },
+
+  recentBox: {
+    marginHorizontal: 20, marginTop: 10, padding: 14, paddingBottom: 6,
+    backgroundColor: colors.surface, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border,
+  },
+  recentHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 },
+  recentRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10 },
+  recentText: { flex: 1, fontFamily: fonts.body, fontSize: 14, color: colors.textSoft },
+  sheetFooter: {
+    flexDirection: 'row', gap: 10, paddingTop: 14, marginTop: 6,
+    borderTopWidth: 1, borderTopColor: colors.hairline,
   },
 
-  gridTitle:   { color: LIGHT, fontSize: 12, lineHeight: 16, fontWeight: '500' },
-  gridAuthor:  { color: MUTED, fontSize: 11, marginTop: 2 },
+  cardTitle:  { fontFamily: fonts.medium, color: colors.text, fontSize: 12.5, lineHeight: 16, marginTop: 8 },
+  cardAuthor: { fontFamily: fonts.body, color: colors.muted, fontSize: 11, marginTop: 2 },
 
-  pagination:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 16 },
-  pageBtn:     { backgroundColor: CARD, borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingHorizontal: 16, paddingVertical: 10 },
-  pageBtnOff:  { opacity: 0.4 },
-  pageBtnText: { color: LIGHT, fontSize: 13 },
-  pageNum:     { color: MUTED, fontSize: 12 },
+  badge: { position: 'absolute', bottom: 6, right: 6, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 3 },
+  badgeFree: { backgroundColor: colors.success },
+  badgePaid: { backgroundColor: colors.primary },
+  badgeText: { fontFamily: fonts.bold, color: '#FFFFFF', fontSize: 9.5, letterSpacing: 0.4 },
+
+  pagination: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 12 },
+  optionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
 })

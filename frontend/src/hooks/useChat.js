@@ -32,7 +32,7 @@ export function useChatMessages(sessionId) {
 
 export function useCreateSession(bookId) {
   const qc = useQueryClient()
-  const { setActiveSessionId } = useUIStore()
+  const setActiveSession = useUIStore((s) => s.setActiveSession)
 
   return useMutation({
     mutationFn: (title) => api.createChatSession(bookId, title),
@@ -44,14 +44,14 @@ export function useCreateSession(bookId) {
       )
       // Pre-seed an empty messages cache so there's no loading flash
       qc.setQueryData(chatKeys.messages(newSession.id), [])
-      setActiveSessionId(newSession.id)
+      setActiveSession(bookId, newSession.id)
     },
   })
 }
 
 export function useDeleteSession(bookId) {
   const qc = useQueryClient()
-  const { setActiveSessionId } = useUIStore()
+  const setActiveSession = useUIStore((s) => s.setActiveSession)
 
   return useMutation({
     mutationFn: (sessionId) => api.deleteChatSession(sessionId),
@@ -63,9 +63,9 @@ export function useDeleteSession(bookId) {
       qc.setQueryData(chatKeys.sessions(bookId), updated)
 
       // Auto-select next session
-      const active = useUIStore.getState().activeSessionId
+      const active = useUIStore.getState().activeSessionByBook[bookId]
       if (active === sessionId) {
-        setActiveSessionId(updated[0]?.id ?? null)
+        setActiveSession(bookId, updated[0]?.id ?? null)
       }
       return { prev }
     },
@@ -81,21 +81,26 @@ export function useDeleteSession(bookId) {
 }
 
 /**
- * Send a message + receive AI reply.
+ * Send a message + receive AI reply. Call mutate({ sessionId, content }) —
+ * the session id is passed per call so a session created moments earlier
+ * (first message of a new chat) is used, not a stale null from render time.
  * Full optimistic UI:
  *  1. User message inserted immediately with a temp id.
  *  2. Typing bubble shown via isPending.
  *  3. On success: replace temp id + append AI response.
  *  4. On error: remove the optimistic message + show toast.
  */
-export function useSendMessage(sessionId, bookId) {
+export function useSendMessage(bookId) {
   const qc = useQueryClient()
   const addToast = useUIStore((s) => s.addToast)
 
   return useMutation({
-    mutationFn: (content) => api.sendChatMessage(sessionId, { content, bookId }),
+    mutationFn: ({ sessionId, content }) => {
+      if (!sessionId) throw new Error('No chat session')
+      return api.sendChatMessage(sessionId, { content, bookId })
+    },
 
-    onMutate: async (content) => {
+    onMutate: async ({ sessionId, content }) => {
       await qc.cancelQueries({ queryKey: chatKeys.messages(sessionId) })
       const prev = qc.getQueryData(chatKeys.messages(sessionId))
 
@@ -107,10 +112,11 @@ export function useSendMessage(sessionId, bookId) {
       qc.setQueryData(chatKeys.messages(sessionId), (old) =>
         [...(old ?? []), optimisticMsg]
       )
-      return { prev, tempId }
+      return { prev, tempId, sessionId }
     },
 
-    onSuccess: (res, _content, ctx) => {
+    onSuccess: (res, { content: _content }, ctx) => {
+      const sessionId = ctx.sessionId
       qc.setQueryData(chatKeys.messages(sessionId), (old) => {
         // Replace temp user message with confirmed one + add AI reply
         const withoutTemp = old?.filter(m => m.id !== ctx.tempId) ?? []
@@ -137,9 +143,9 @@ export function useSendMessage(sessionId, bookId) {
       )
     },
 
-    onError: (_err, _content, ctx) => {
+    onError: (_err, _vars, ctx) => {
       // Roll back optimistic message
-      qc.setQueryData(chatKeys.messages(sessionId), ctx.prev)
+      if (ctx?.sessionId) qc.setQueryData(chatKeys.messages(ctx.sessionId), ctx.prev)
       addToast('Message failed — please try again', 'error')
     },
   })

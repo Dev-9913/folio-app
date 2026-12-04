@@ -1,21 +1,26 @@
 import { useState } from 'react'
 import {
-  View, Text, TextInput, TouchableOpacity,
-  KeyboardAvoidingView, Platform, ActivityIndicator,
-  ScrollView,
+  View, Text, TextInput, Pressable,
+  KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Image, useWindowDimensions,
 } from 'react-native'
-import { useSignIn, useSignUp, useOAuth } from '@clerk/clerk-expo'
+import { useSignIn, useSignUp, useSSO } from '@clerk/clerk-expo'
 import * as WebBrowser from 'expo-web-browser'
+import { LinearGradient } from 'expo-linear-gradient'
+import { SafeAreaView } from 'react-native-safe-area-context'
 import * as api from '../services/api'
 import { AntDesign, Feather } from '@expo/vector-icons'
+import { colors, fonts, radius } from '../theme'
+import { Button, FadeIn, haptic } from '../components/ui'
 
 WebBrowser.maybeCompleteAuthSession()
 
 export default function LoginScreen() {
   const { signIn, setActive: setSignInActive, isLoaded: signInLoaded } = useSignIn()
   const { signUp, setActive: setSignUpActive, isLoaded: signUpLoaded } = useSignUp()
-  const { startOAuthFlow: googleFlow } = useOAuth({ strategy: 'oauth_google' })
-  const { startOAuthFlow: appleFlow  } = useOAuth({ strategy: 'oauth_apple'  })
+  // useSSO replaces the deprecated useOAuth (same browser flow, newer API)
+  const { startSSOFlow } = useSSO()
+  const googleFlow = () => startSSOFlow({ strategy: 'oauth_google' })
+  const appleFlow  = () => startSSOFlow({ strategy: 'oauth_apple' })
 
   const [mode, setMode]           = useState('login')
   const [form, setForm]           = useState({ name: '', email: '', password: '' })
@@ -185,282 +190,295 @@ export default function LoginScreen() {
     }
   }
 
+  // ── Forgot password (Clerk reset_password_email_code) ──────────────────────
+  // step 'email' → send code; step 'code' → code + new password → signed in
+  const [reset, setReset] = useState(null) // null | 'email' | 'code'
+  const [resetCode, setResetCode] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+
+  async function sendResetCode() {
+    if (!signInLoaded) return
+    if (!form.email) { setError('Enter your email first.'); return }
+    setLoading(true); setError('')
+    try {
+      await signIn.create({ strategy: 'reset_password_email_code', identifier: form.email })
+      setReset('code')
+    } catch (err) {
+      setError(err.errors?.[0]?.longMessage || err.errors?.[0]?.message || 'Could not send a reset code.')
+    } finally { setLoading(false) }
+  }
+
+  async function confirmReset() {
+    if (!resetCode || !newPassword) { setError('Enter the code and a new password.'); return }
+    setLoading(true); setError('')
+    try {
+      const result = await signIn.attemptFirstFactor({
+        strategy: 'reset_password_email_code', code: resetCode, password: newPassword,
+      })
+      if (result.status === 'complete') {
+        await setSignInActive({ session: result.createdSessionId })
+        await syncAfterAuth(null, form.email)
+      } else if (result.status === 'needs_second_factor') {
+        setReset(null); setNeeds2FA(true)
+      } else {
+        setError('Could not reset the password. Please try again.')
+      }
+    } catch (err) {
+      setError(err.errors?.[0]?.longMessage || err.errors?.[0]?.message || 'Invalid code.')
+    } finally { setLoading(false) }
+  }
+
   const handleSubmit = mode === 'login' ? handleEmailLogin : handleEmailRegister
+  const switchMode = (m) => { if (m === mode) return; haptic.tap(); setMode(m); setError(''); setVerifying(false) }
+  const back = (fn) => () => { fn(); setError('') }
 
-  // ── 2FA / Client Trust screen ─────────────────────────────────────────────
-  if (needs2FA) {
+  // ── Reset password screens ─────────────────────────────────────────────────
+  if (reset) {
     return (
-      <KeyboardAvoidingView
-        className="flex-1 bg-folio-bg"
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      >
-        <ScrollView
-          className="flex-1"
-          contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingHorizontal: 24 }}
-          keyboardShouldPersistTaps="handled"
-        >
-          <View className="items-center mb-10">
-            <Text className="text-folio-accent text-5xl font-bold tracking-widest"
-              style={{ fontFamily: 'Georgia' }}>Folio</Text>
-            <Text className="text-folio-muted text-sm mt-2">Verify your identity</Text>
-          </View>
-
-          <View className="bg-folio-card border border-folio-border rounded-2xl p-6">
-            <Text className="text-folio-text text-base text-center mb-2">
-              We sent a 6-digit code to
-            </Text>
-            <Text className="text-folio-accent text-base text-center font-semibold mb-6">
-              {form.email}
-            </Text>
-
-            <TextInput
-              className="bg-folio-elevated border border-folio-border rounded-xl px-4 py-3 text-folio-text text-base mb-4 text-center tracking-widest"
-              placeholder="000000"
-              placeholderTextColor="#8A8070"
-              value={totpCode}
-              onChangeText={setTotpCode}
-              keyboardType="number-pad"
-              maxLength={6}
-              autoFocus
-            />
-
-            {error !== '' && (
-              <View className="bg-red-900/20 border border-folio-error rounded-lg px-3 py-2 mb-4">
-                <Text className="text-folio-error text-sm">{error}</Text>
-              </View>
-            )}
-
-            <TouchableOpacity
-              className={`bg-folio-accent rounded-xl py-4 items-center ${loading ? 'opacity-60' : ''}`}
-              onPress={handle2FA}
-              disabled={loading}
-            >
-              {loading
-                ? <ActivityIndicator color="#0F0E0C" />
-                : <Text className="text-folio-bg text-base font-bold">Verify</Text>
-              }
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              className="mt-4 items-center"
-              onPress={() => { setNeeds2FA(false); setTotpCode(''); setError('') }}
-            >
-              <Text className="text-folio-muted text-sm">← Back to sign in</Text>
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      <Shell title="Reset password" subtitle={reset === 'email' ? 'We’ll email you a code' : `Code sent to ${form.email}`}>
+        {reset === 'email' ? (
+          <>
+            <Field icon="mail" placeholder="Email" value={form.email} onChangeText={set('email')}
+              keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" autoFocus />
+            <ErrorBox error={error} />
+            <Button title="Send code" iconRight="arrow-right" onPress={sendResetCode} loading={loading} />
+          </>
+        ) : (
+          <>
+            <Field icon="hash" placeholder="6-digit code" value={resetCode} onChangeText={setResetCode} keyboardType="number-pad" maxLength={6} autoFocus />
+            <Field icon="lock" placeholder="New password" value={newPassword} onChangeText={setNewPassword}
+              secureTextEntry={!showPassword} autoComplete="new-password"
+              right={<EyeToggle show={showPassword} onPress={() => setShowPassword(!showPassword)} />} />
+            <ErrorBox error={error} />
+            <Button title="Set password & sign in" iconRight="arrow-right" onPress={confirmReset} loading={loading} />
+          </>
+        )}
+        <TextLink label="Back to sign in" onPress={back(() => { setReset(null); setResetCode(''); setNewPassword('') })} />
+      </Shell>
     )
   }
 
-  // ── Email verification screen (signup) ────────────────────────────────────
-  if (verifying) {
+  // ── Code entry (sign-up email verification, or 2FA / new-device check) ─────
+  if (needs2FA || verifying) {
+    const isTwoFA = needs2FA
     return (
-      <KeyboardAvoidingView
-        className="flex-1 bg-folio-bg"
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      >
-        <ScrollView
-          className="flex-1"
-          contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingHorizontal: 24 }}
-          keyboardShouldPersistTaps="handled"
-        >
-          <View className="items-center mb-10">
-            <Text className="text-folio-accent text-5xl font-bold tracking-widest"
-              style={{ fontFamily: 'Georgia' }}>Folio</Text>
-            <Text className="text-folio-muted text-sm mt-2">Verify your email</Text>
-          </View>
-
-          <View className="bg-folio-card border border-folio-border rounded-2xl p-6">
-            <Text className="text-folio-text text-base text-center mb-2">
-              We sent a 6-digit code to
-            </Text>
-            <Text className="text-folio-accent text-base text-center font-semibold mb-6">
-              {form.email}
-            </Text>
-
-            <TextInput
-              className="bg-folio-elevated border border-folio-border rounded-xl px-4 py-3 text-folio-text text-base mb-4 text-center tracking-widest"
-              placeholder="000000"
-              placeholderTextColor="#8A8070"
-              value={code}
-              onChangeText={setCode}
-              keyboardType="number-pad"
-              maxLength={6}
-              autoFocus
-            />
-
-            {error !== '' && (
-              <View className="bg-red-900/20 border border-folio-error rounded-lg px-3 py-2 mb-4">
-                <Text className="text-folio-error text-sm">{error}</Text>
-              </View>
-            )}
-
-            <TouchableOpacity
-              className={`bg-folio-accent rounded-xl py-4 items-center ${loading ? 'opacity-60' : ''}`}
-              onPress={handleVerifyCode}
-              disabled={loading}
-            >
-              {loading
-                ? <ActivityIndicator color="#0F0E0C" />
-                : <Text className="text-folio-bg text-base font-bold">Verify Email</Text>
-              }
-            </TouchableOpacity>
-
-            <TouchableOpacity className="mt-4 items-center" onPress={() => setVerifying(false)}>
-              <Text className="text-folio-muted text-sm">← Back</Text>
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+      <Shell title="Check your email" subtitle={`We sent a 6-digit code to ${form.email}`}>
+        <TextInput
+          style={st.codeInput}
+          placeholder="••••••"
+          placeholderTextColor={colors.faint}
+          value={isTwoFA ? totpCode : code}
+          onChangeText={isTwoFA ? setTotpCode : setCode}
+          keyboardType="number-pad"
+          maxLength={6}
+          autoFocus
+          selectionColor={colors.primary}
+        />
+        <ErrorBox error={error} />
+        <Button
+          title={isTwoFA ? 'Verify' : 'Verify email'}
+          onPress={isTwoFA ? handle2FA : handleVerifyCode}
+          loading={loading}
+          iconRight="arrow-right"
+        />
+        <TextLink
+          label="Back to sign in"
+          onPress={back(() => { if (isTwoFA) { setNeeds2FA(false); setTotpCode('') } else { setVerifying(false) } })}
+        />
+      </Shell>
     )
   }
 
-  // ── Main login / register screen ───────────────────────────────────────────
+  // ── Main sign in / register ────────────────────────────────────────────────
   return (
-    <KeyboardAvoidingView
-      className="flex-1 bg-folio-bg"
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-    >
-      <ScrollView
-        className="flex-1"
-        contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingHorizontal: 24 }}
-        keyboardShouldPersistTaps="handled"
-      >
-        {/* Logo */}
-        <View className="items-center mb-10">
-          <Text className="text-folio-accent text-5xl font-bold tracking-widest"
-            style={{ fontFamily: 'Georgia' }}>
-            Folio
-          </Text>
-          <Text className="text-folio-muted text-sm mt-2">
-            Your AI reading companion
-          </Text>
-        </View>
+    <Shell title="Folio" subtitle="Your AI reading companion" brand>
+      <View style={st.segment}>
+        {['login', 'register'].map((m) => (
+          <Pressable key={m} onPress={() => switchMode(m)} style={[st.segItem, mode === m && st.segItemActive]}>
+            <Text style={[st.segText, mode === m && st.segTextActive]}>{m === 'login' ? 'Sign In' : 'Register'}</Text>
+          </Pressable>
+        ))}
+      </View>
 
-        {/* Card */}
-        <View className="bg-folio-card border border-folio-border rounded-2xl p-6">
+      {mode === 'register' && (
+        <Field icon="user" placeholder="Full name" value={form.name} onChangeText={set('name')} autoCapitalize="words" autoComplete="name" />
+      )}
+      <Field
+        icon="mail" placeholder="Email" value={form.email} onChangeText={set('email')}
+        keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email"
+      />
+      <Field
+        icon="lock" placeholder="Password" value={form.password} onChangeText={set('password')}
+        secureTextEntry={!showPassword} autoComplete={mode === 'login' ? 'password' : 'new-password'}
+        onSubmitEditing={handleSubmit} returnKeyType="go"
+        right={<EyeToggle show={showPassword} onPress={() => setShowPassword(!showPassword)} />}
+      />
 
-          {/* Tabs */}
-          <View className="flex-row bg-folio-elevated rounded-xl p-1 mb-5">
-            {['login', 'register'].map((m) => (
-              <TouchableOpacity
-                key={m}
-                className={`flex-1 py-2 rounded-xl items-center ${mode === m ? 'bg-folio-accent' : ''}`}
-                onPress={() => { setMode(m); setError(''); setVerifying(false) }}
-              >
-                <Text className={`text-sm font-semibold ${mode === m ? 'text-folio-bg' : 'text-folio-muted'}`}>
-                  {m === 'login' ? 'Sign In' : 'Register'}
-                </Text>
-              </TouchableOpacity>
-            ))}
-          </View>
+      {mode === 'login' && (
+        <Pressable onPress={() => { setError(''); setReset('email') }} hitSlop={8} style={st.forgot}>
+          <Text style={st.forgotText}>Forgot password?</Text>
+        </Pressable>
+      )}
 
-          {/* Name field — register only */}
-          {mode === 'register' && (
-            <TextInput
-              className="bg-folio-elevated border border-folio-border rounded-xl px-4 py-3 text-folio-text text-base mb-3"
-              placeholder="Full name"
-              placeholderTextColor="#8A8070"
-              value={form.name}
-              onChangeText={set('name')}
-              autoCapitalize="words"
-            />
-          )}
+      <ErrorBox error={error} />
 
-          <TextInput
-            className="bg-folio-elevated border border-folio-border rounded-xl px-4 py-3 text-folio-text text-base mb-3"
-            placeholder="Email"
-            placeholderTextColor="#8A8070"
-            value={form.email}
-            onChangeText={set('email')}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
+      <Button
+        title={mode === 'login' ? 'Sign In' : 'Create Account'}
+        iconRight="arrow-right"
+        onPress={handleSubmit}
+        loading={loading}
+        style={{ marginTop: mode === 'login' ? 4 : 8 }}
+      />
 
-          <View className="relative mb-4 justify-center">
-            <TextInput
-              className="bg-folio-elevated border border-folio-border rounded-xl pl-4 pr-12 py-3 text-folio-text text-base"
-              placeholder="Password"
-              placeholderTextColor="#8A8070"
-              value={form.password}
-              onChangeText={set('password')}
-              secureTextEntry={!showPassword}
-            />
-            <TouchableOpacity
-              className="absolute right-4"
-              onPress={() => setShowPassword(!showPassword)}
-            >
-              <Feather
-                name={showPassword ? "eye" : "eye-off"}
-                size={20}
-                color="#8A8070"
-              />
-            </TouchableOpacity>
-          </View>
+      <View style={st.dividerRow}>
+        <View style={st.dividerLine} />
+        <Text style={st.dividerText}>or continue with</Text>
+        <View style={st.dividerLine} />
+      </View>
 
-          {error !== '' && (
-            <View className="bg-red-900/20 border border-folio-error rounded-lg px-3 py-2 mb-4">
-              <Text className="text-folio-error text-sm">{error}</Text>
-            </View>
-          )}
+      <Pressable onPress={handleGoogle} style={({ pressed }) => [st.google, pressed && { opacity: 0.85 }]} accessibilityRole="button">
+        <AntDesign name="google" size={19} color="#4285F4" />
+        <Text style={st.googleText}>Google</Text>
+      </Pressable>
+      {Platform.OS === 'ios' && (
+        <Button title="Apple" variant="secondary" onPress={handleApple} style={{ marginTop: 10 }} />
+      )}
 
-          {/* Primary button */}
-          <TouchableOpacity
-            className={`bg-folio-accent rounded-xl py-4 items-center mb-4 ${loading ? 'opacity-60' : ''}`}
-            onPress={handleSubmit}
-            disabled={loading}
-          >
-            {loading
-              ? <ActivityIndicator color="#0F0E0C" />
-              : <Text className="text-folio-bg text-base font-bold">
-                  {mode === 'login' ? 'Sign In' : 'Create Account'}
-                </Text>
-            }
-          </TouchableOpacity>
-
-          {/* Divider */}
-          <View className="flex-row items-center mb-4">
-            <View className="flex-1 h-px bg-folio-border" />
-            <Text className="text-folio-muted text-xs mx-3">or continue with</Text>
-            <View className="flex-1 h-px bg-folio-border" />
-          </View>
-
-          {/* Social buttons */}
-          <View className="flex-row gap-3">
-            <TouchableOpacity
-              onPress={handleGoogle}
-              style={{
-                flex: 1, flexDirection: 'row', alignItems: 'center',
-                justifyContent: 'center', backgroundColor: '#ffffff',
-                borderRadius: 12, paddingVertical: 12, gap: 8,
-              }}
-            >
-              <AntDesign name="google" size={18} color="#4285F4" />
-              <Text style={{ color: '#1a1a1a', fontSize: 13, fontWeight: '600' }}>Google</Text>
-            </TouchableOpacity>
-
-            {Platform.OS === 'ios' && (
-              <TouchableOpacity
-                onPress={handleApple}
-                style={{
-                  flex: 1, flexDirection: 'row', alignItems: 'center',
-                  justifyContent: 'center', backgroundColor: '#000000',
-                  borderRadius: 12, paddingVertical: 12, gap: 8,
-                }}
-              >
-                <AntDesign name="apple1" size={18} color="#ffffff" />
-                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>Apple</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        </View>
-
-        <Text className="text-folio-muted text-xs text-center mt-6 leading-5">
-          Your books stay on your device.{'\n'}We only sync your progress.
-        </Text>
-      </ScrollView>
-    </KeyboardAvoidingView>
+      <Text style={st.footnote}>Your books stay on your device.{'\n'}We only sync your progress.</Text>
+    </Shell>
   )
 }
+
+const ART = require('../../assets/art/login.jpg')
+
+// Shared frame: artwork header that fades into the page, keyboard-aware scroll.
+function Shell({ title, subtitle, brand, children }) {
+  const { width, height } = useWindowDimensions()
+  const artH = Math.min(height * 0.42, width * 1.05)
+  const artS = Math.max(artH * 1.45, width * 1.1)
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} bounces={false}>
+          <View style={{ height: artH, overflow: 'hidden' }}>
+            {/* Square art scaled up and anchored on the books + candle (lower part of the image) */}
+            <Image
+              source={ART}
+              style={{ position: 'absolute', width: artS, height: artS, top: artH - artS * 0.9, left: width - artS * 0.92 }}
+              resizeMode="cover"
+            />
+            <LinearGradient
+              colors={['rgba(13,13,14,0.35)', 'rgba(13,13,14,0)', 'rgba(13,13,14,0.7)', colors.background]}
+              locations={[0, 0.3, 0.78, 1]}
+              style={StyleSheet.absoluteFill}
+            />
+            <SafeAreaView edges={['top']} style={st.heroText}>
+              <FadeIn distance={16}>
+                <Text style={brand ? st.brand : st.heroTitle}>{title}</Text>
+                <Text style={st.brandSub}>{subtitle}</Text>
+              </FadeIn>
+            </SafeAreaView>
+          </View>
+          <FadeIn delay={60} style={st.form}>{children}</FadeIn>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </View>
+  )
+}
+
+function Field({ icon, right, ...props }) {
+  const [focused, setFocused] = useState(false)
+  return (
+    <View style={[st.field, focused && st.fieldFocused]}>
+      <Feather name={icon} size={18} color={focused ? colors.primary : colors.muted} />
+      <TextInput
+        {...props}
+        style={st.fieldInput}
+        placeholderTextColor={colors.faint}
+        selectionColor={colors.primary}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+      />
+      {right}
+    </View>
+  )
+}
+
+function EyeToggle({ show, onPress }) {
+  return (
+    <Pressable onPress={onPress} hitSlop={10} accessibilityLabel={show ? 'Hide password' : 'Show password'}>
+      <Feather name={show ? 'eye' : 'eye-off'} size={18} color={colors.muted} />
+    </Pressable>
+  )
+}
+
+function TextLink({ label, onPress }) {
+  return (
+    <Pressable style={{ alignItems: 'center', marginTop: 20 }} hitSlop={8} onPress={onPress}>
+      <Text style={st.link}>{label}</Text>
+    </Pressable>
+  )
+}
+
+function ErrorBox({ error }) {
+  if (!error) return null
+  return (
+    <View style={st.error}>
+      <Feather name="alert-circle" size={15} color={colors.error} />
+      <Text style={st.errorText}>{error}</Text>
+    </View>
+  )
+}
+
+const st = StyleSheet.create({
+  heroText: { flex: 1, justifyContent: 'flex-end', paddingHorizontal: 24, paddingBottom: 14 },
+  brand: { fontFamily: fonts.headingBold, fontSize: 48, lineHeight: 58, color: colors.text, textShadowColor: 'rgba(0,0,0,0.6)', textShadowRadius: 14 },
+  heroTitle: { fontFamily: fonts.headingBold, fontSize: 34, lineHeight: 42, color: colors.text },
+  brandSub: { fontFamily: fonts.body, fontSize: 15, color: colors.textSoft, marginTop: 2 },
+
+  form: { paddingHorizontal: 24, paddingTop: 10, paddingBottom: 32 },
+  segment: {
+    flexDirection: 'row', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border,
+    borderRadius: radius.md, padding: 4, marginBottom: 18,
+  },
+  segItem: { flex: 1, height: 42, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center' },
+  segItemActive: { backgroundColor: colors.primary },
+  segText: { fontFamily: fonts.medium, fontSize: 14, color: colors.muted },
+  segTextActive: { fontFamily: fonts.semibold, color: colors.onPrimary },
+
+  field: {
+    flexDirection: 'row', alignItems: 'center', gap: 12, height: 54, marginBottom: 12,
+    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border,
+    borderRadius: radius.md, paddingHorizontal: 16,
+  },
+  fieldFocused: { borderColor: colors.primaryLine },
+  fieldInput: { flex: 1, color: colors.text, fontFamily: fonts.body, fontSize: 15, paddingVertical: 0, outlineStyle: 'none' },
+
+  forgot: { alignSelf: 'flex-end', marginBottom: 14, marginTop: -2 },
+  forgotText: { fontFamily: fonts.medium, fontSize: 12.5, color: colors.muted },
+
+  error: {
+    flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginBottom: 12,
+    backgroundColor: colors.errorDim, borderWidth: 1, borderColor: 'rgba(239,68,68,0.35)',
+    borderRadius: radius.sm, paddingHorizontal: 12, paddingVertical: 10,
+  },
+  errorText: { flex: 1, color: colors.error, fontFamily: fonts.body, fontSize: 13, lineHeight: 18 },
+
+  dividerRow: { flexDirection: 'row', alignItems: 'center', marginVertical: 20, gap: 12 },
+  dividerLine: { flex: 1, height: 1, backgroundColor: colors.border },
+  dividerText: { fontFamily: fonts.body, fontSize: 12.5, color: colors.muted },
+
+  google: {
+    height: 52, borderRadius: radius.md, backgroundColor: '#FFFFFF',
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10,
+  },
+  googleText: { fontFamily: fonts.semibold, fontSize: 15.5, color: '#1A1A1C' },
+
+  codeInput: {
+    height: 62, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border,
+    backgroundColor: colors.surface, color: colors.text, textAlign: 'center',
+    fontFamily: fonts.semibold, fontSize: 26, letterSpacing: 10, marginBottom: 14,
+  },
+  link: { fontFamily: fonts.medium, color: colors.muted, fontSize: 14 },
+  footnote: { fontFamily: fonts.body, color: colors.muted, fontSize: 12.5, lineHeight: 19, textAlign: 'center', marginTop: 26 },
+})

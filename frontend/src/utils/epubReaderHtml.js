@@ -1,14 +1,17 @@
+// epub.js + JSZip are inlined (not loaded from a CDN) so books open offline.
+import { JSZIP_SRC, EPUBJS_SRC } from '../vendor/readerLibs'
+
 export function buildReaderHtml() {
   return `<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes"/>
-<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/epubjs@0.3.93/dist/epub.min.js"></script>
+<script>${JSZIP_SRC}</script>
+<script>${EPUBJS_SRC}</script>
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
-  html,body{width:100%;height:100%;overflow:hidden;background:#0F0E0C}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0D0D0E}
   #viewer{width:100vw;height:100vh;transform-origin:top left;will-change:transform}
   #viewer iframe{border:none !important}
   ::selection{background:rgba(232,168,56,0.3)}
@@ -19,7 +22,8 @@ export function buildReaderHtml() {
 <script>
 (function(){
   var rn = function(d){ try{ window.ReactNativeWebView.postMessage(JSON.stringify(d)) }catch(e){} }
-  var log = function(msg){ rn({type:'debug', msg: msg}) }
+  var IS_DEBUG = false; // Set to true if you need to debug rendering issues
+  var log = function(msg){ if(IS_DEBUG) rn({type:'debug', msg: msg}) }
 
   var book, rendition
   var locationsReady   = false
@@ -29,17 +33,17 @@ export function buildReaderHtml() {
   var currentCfi        = null
 
   var THEMES = {
-    dark:  {background:'#0F0E0C',color:'#F0EBE1','line-height':'1.75','user-select':'text','-webkit-user-select':'text'},
+    dark:  {background:'#0D0D0E',color:'#ECEAE6','line-height':'1.75','user-select':'text','-webkit-user-select':'text'},
     light: {background:'#F8F4ED',color:'#1A1410','line-height':'1.75','user-select':'text','-webkit-user-select':'text'},
     sepia: {background:'#F5EBCF',color:'#2C1810','line-height':'1.75','user-select':'text','-webkit-user-select':'text'}
   }
-  var BG = { dark:'#0F0E0C', light:'#F8F4ED', sepia:'#F5EBCF' }
+  var BG = { dark:'#0D0D0E', light:'#F8F4ED', sepia:'#F5EBCF' }
 
   window.initReader = function(b64, savedCfi, theme, fontSize, topInset, bookId, cachedLocs){
     if(!b64){ rn({type:'error',msg:'No EPUB data'}); return }
     if(book){ try{ book.destroy() }catch(e){} }
 
-    var bg = BG[theme] || '#0F0E0C'
+    var bg = BG[theme] || '#0D0D0E'
     document.body.style.background = bg
     document.getElementById('viewer').style.background = bg
 
@@ -220,6 +224,8 @@ export function buildReaderHtml() {
       .catch(function(){})
 
     rendition.on('relocated', function(loc){
+      // A settled page turn (not selection drift) becomes the new pinned offset
+      if(!window.__folioSelActive && window.__folioRecordPin) window.__folioRecordPin()
       currentCfi = loc.start.cfi
       var pct = locationsReady
         ? Math.round((book.locations.percentageFromCfi(loc.start.cfi)||0)*100)
@@ -229,89 +235,29 @@ export function buildReaderHtml() {
 
     // ── RENDERED — log everything about the spine item ────────────────────
     rendition.on("rendered", function(section){
-
       log("RENDERED KEYS = " + Object.keys(section).join(","));
-
       log("SECTION = " + JSON.stringify({
           idref: section.idref,
           href: section.href,
           index: section.index,
           canonical: section.canonical
       }));
-
     });
 
     // ── CONTENT HOOK — log what href we detect ────────────────────────────
     rendition.hooks.content.register(function(contents){
       var doc = contents.document
 
-      // Try every possible way to get the href
-      var hrefA = contents.sectionIndex !== undefined ? 'sectionIndex='+contents.sectionIndex : 'no_sectionIndex'
-      var hrefB = contents.section ? (contents.section.href || 'section.href=undefined') : 'no_contents.section'
-      var hrefC = doc.location ? doc.location.href : 'no_doc.location'
-      var hrefD = doc.URL || 'no_doc.URL'
-
-      // Try getting from book.spine using sectionIndex
-      var spineItem = null
-      var spineHref = 'no_spine'
-      if(contents.sectionIndex !== undefined){
-        spineItem = book.spine.get(contents.sectionIndex)
-        spineHref = spineItem ? (spineItem.href || spineItem.canonical || 'spine_no_href') : 'spine_null'
-      }
-
-      log('HOOK: A='+hrefA+' B='+hrefB+' C='+hrefC.slice(-40)+' D='+hrefD.slice(-40)+' spine='+spineHref)
-
-      // Also log the actual document body class and epub:type to confirm which page this is
-      var bodyEl   = doc.body
-      var bodyClass= bodyEl ? (bodyEl.className || 'no_class') : 'no_body'
-      var bodyType = bodyEl ? (bodyEl.getAttribute('epub:type') || bodyEl.getAttribute('data-epub-type') || 'no_epubtype') : 'no_body'
-      var sections = doc.querySelectorAll('section')
-      var secInfo  = ''
-      for(var i=0;i<sections.length;i++){
-        secInfo += '[class='+sections[i].className+' id='+sections[i].id+']'
-      }
-      log('HOOK_DOM: bodyClass='+bodyClass+' bodyType='+bodyType+' sections='+secInfo)
-
-      // Log image sizes
-      var imgs = doc.querySelectorAll('img')
-      for(var j=0;j<imgs.length;j++){
-        log('IMG['+j+']: src='+imgs[j].src.slice(-30)+' w='+imgs[j].offsetWidth+' h='+imgs[j].offsetHeight+' naturalW='+imgs[j].naturalWidth+' naturalH='+imgs[j].naturalHeight)
-      }
-
       // Base styles — minimal overrides only
       var style = doc.createElement('style')
-      style.innerHTML =\`
-          img, svg {
-          max-width: 100%;
-          height: auto;
-        }
+      style.innerHTML = \`
+          img, svg { max-width: 100% !important; height: auto !important; }
       \`
-      setTimeout(() => {
-
-        const body = doc.body;
-        const html = doc.documentElement;
-
-        log(
-            "MEASURE " +
-            contents.sectionIndex +
-            " SW=" + body.scrollWidth +
-            " CW=" + body.clientWidth +
-            " SH=" + body.scrollHeight +
-            " CH=" + body.clientHeight
-        );
-
-        log(
-            "HTML SW=" +
-            html.scrollWidth +
-            " CW=" +
-            html.clientWidth
-        );
-
-      },500);
       doc.head.appendChild(style)
+
       // Temporary Standard Ebooks frontmatter fix
       var fixFrontmatter = doc.createElement("style");
-      fixFrontmatter.innerHTML =\`
+      fixFrontmatter.innerHTML = \`
       section.epub-type-contains-word-titlepage h1,
       section.epub-type-contains-word-titlepage p,
       section.epub-type-contains-word-imprint h2,
@@ -324,15 +270,117 @@ export function buildReaderHtml() {
       }
       \`;
       doc.head.appendChild(fixFrontmatter);
-      // Selection handler
+
+      // ── Selection: easier to start, never breaks across pages ────────────
+      // 1. Selection styling + force selectable text (SE links/sections block it)
+      var selStyle = doc.createElement('style')
+      selStyle.innerHTML = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; } a { -webkit-user-drag: none; } ::selection { background: rgba(244,185,66,0.35) !important; }'
+      doc.head.appendChild(selStyle)
+
+      // 2. Page pin — dragging a selection handle toward the page edge makes
+      //    the paginated container auto-scroll sideways, leaving the view stuck
+      //    between two pages. We remember the settled page offset, hold it for
+      //    as long as a selection exists, and snap back when it is cleared.
+      function getContainer(){
+        return (rendition && rendition.manager && rendition.manager.container) || null
+      }
+      function scrollEl(){ return doc.scrollingElement || doc.documentElement }
+      function hasSelection(){
+        var sel = doc.getSelection()
+        return !!(sel && sel.toString().length > 0)
+      }
+      window.__folioRecordPin = function(){
+        var c = getContainer(), se = scrollEl()
+        window.__folioPin = { c: c ? c.scrollLeft : 0, d: se ? se.scrollLeft : 0 }
+      }
+      window.__folioRestorePin = function(){
+        var P = window.__folioPin
+        if(!P) return
+        var c = getContainer(), se = scrollEl()
+        if(c  && c.scrollLeft  !== P.c) c.scrollLeft  = P.c
+        if(se && se.scrollLeft !== P.d) se.scrollLeft = P.d
+      }
+      var restorePin = window.__folioRestorePin
+      var cont = getContainer()
+      if(cont && !cont.__folioPinBound){
+        cont.__folioPinBound = true
+        cont.addEventListener('scroll', function(){ if(window.__folioSelActive) window.__folioRestorePin() }, {passive:true})
+      }
+      doc.addEventListener('scroll', function(){ if(hasSelection()) restorePin() }, {passive:true})
+      doc.addEventListener('touchstart', function(){
+        if(!hasSelection()){ window.__folioSelActive = false; window.__folioRecordPin() }
+      }, {passive:true, capture:true})
+      if(!window.__folioPin) window.__folioRecordPin()
+
+      // 3. Clamp — if the selection spills onto the previous/next page, trim it
+      //    back to what is actually visible on the current page.
+      function clampSelection(sel){
+        // Skip clamping if zoomed. Panning the view via selection drag is expected here.
+        if (window.currentScale && window.currentScale > 1.05) return;
+        
+        try{
+          if(!sel || sel.rangeCount === 0) return
+          var range = sel.getRangeAt(0)
+          var frame = contents.window && contents.window.frameElement
+          if(!frame) return
+          var fr = frame.getBoundingClientRect()
+          var pad = 4
+          var leftEdge  = -fr.left + pad
+          var rightEdge = window.innerWidth - fr.left - pad
+          var rects = Array.prototype.slice.call(range.getClientRects()).filter(function(r){ return r.width > 0 && r.height > 0 })
+          if(!rects.length) return
+          var visible = rects.filter(function(r){ return r.left < rightEdge && r.right > leftEdge })
+          if(!visible.length) return
+          var first = visible[0], last = visible[visible.length - 1]
+          var overEnd   = rects.some(function(r){ return r.left >= rightEdge }) || last.right  > rightEdge + 2
+          var overStart = rects.some(function(r){ return r.right <= leftEdge }) || first.left < leftEdge - 2
+          var changed = false
+          if(overEnd){
+            var cr = doc.caretRangeFromPoint(Math.min(last.right, rightEdge) - 1, last.top + last.height / 2)
+            if(cr){ range.setEnd(cr.startContainer, cr.startOffset); changed = true }
+          }
+          if(overStart){
+            var cs = doc.caretRangeFromPoint(Math.max(first.left, leftEdge) + 1, first.top + first.height / 2)
+            if(cs){ range.setStart(cs.startContainer, cs.startOffset); changed = true }
+          }
+          if(changed){ sel.removeAllRanges(); sel.addRange(range) }
+        }catch(e){}
+      }
+
+      // 4. Debounced emit — the old code posted on EVERY selectionchange, so the
+      //    AI sheet opened mid-drag and stole the touch from the selection handles.
+      //    Now RN hears about the selection only once it has been stable.
+      var selTimer = null
+      var lastSelKey = ''
+      function emitSelection(){
+        var sel  = doc.getSelection()
+        var text = sel ? sel.toString().trim() : ''
+        if(text.length < 2){ lastSelKey = ''; return }
+        clampSelection(sel)
+        text = sel.toString().trim()
+        if(text.length < 2) return
+        try{
+          var cfiRange = contents.cfiFromRange(sel.getRangeAt(0))
+          var key = cfiRange + '|' + text
+          if(key === lastSelKey) return
+          lastSelKey = key
+          rn({type:'selection', text:text, cfi:cfiRange, isHighlighted:!!activeHighlights[cfiRange]})
+        }catch(e){}
+      }
       doc.addEventListener('selectionchange', function(){
         var sel  = doc.getSelection()
         var text = sel ? sel.toString().trim() : ''
-        if(text.length > 5){
-          try{
-            var cfiRange = contents.cfiFromRange(sel.getRangeAt(0))
-            rn({type:'selection', text:text, cfi:cfiRange, isHighlighted:!!activeHighlights[cfiRange]})
-          }catch(e){}
+        clearTimeout(selTimer)
+        if(text.length > 0){
+          window.__folioSelActive = true
+          restorePin()
+          if(text.length > 1) selTimer = setTimeout(emitSelection, 400)
+        } else {
+          window.__folioSelActive = false
+          restorePin()   // undo any sideways drift the selection caused
+          // Tell RN the selection is gone so it can hide the selection toolbar
+          if(lastSelKey) rn({type:'selectionCleared'})
+          lastSelKey = ''
         }
       })
 
@@ -346,7 +394,10 @@ export function buildReaderHtml() {
       },{passive:true})
       doc.addEventListener('touchend',function(e){
         var sel = doc.getSelection()
-        if(sel&&sel.toString().trim().length>0) return
+        if(sel&&sel.toString().trim().length>0){
+          if(!tMoved&&Date.now()-tT<300){ try{ sel.removeAllRanges() }catch(e){} }
+          return
+        }
         var dx=e.changedTouches[0].clientX-tX, adx=Math.abs(dx)
         var ady=Math.abs(e.changedTouches[0].clientY-tY), dt=Date.now()-tT
         if(adx>50&&ady<60&&dt<500){ if(window.currentScale<=1.05){ dx<0?rendition.next():rendition.prev() } }
@@ -398,12 +449,24 @@ export function buildReaderHtml() {
   }
     
 
+  window.clearTextSelection = function(){
+    try{
+      var frames = document.querySelectorAll('#viewer iframe')
+      for(var i = 0; i < frames.length; i++){
+        var d = frames[i].contentDocument
+        if(d && d.getSelection) d.getSelection().removeAllRanges()
+      }
+    }catch(e){}
+    window.__folioSelActive = false
+    if(window.__folioRestorePin) window.__folioRestorePin()
+  }
+
   window.epubNext = function(){ rendition&&rendition.next() }
   window.epubPrev = function(){ rendition&&rendition.prev() }
 
   window.epubTheme = function(th){
     if(!rendition) return
-    var bg = BG[th] || '#0F0E0C'
+    var bg = BG[th] || '#0D0D0E'
     document.body.style.background = bg
     document.getElementById('viewer').style.background = bg
     rendition.themes.select(th)
@@ -442,11 +505,9 @@ export function buildReaderHtml() {
   }
 
   // ── In-book search ────────────────────────────────────────────────────────
-  // Searches all spine items for query string, returns array of CFI locations.
+  // Searches all spine items sequentially to prevent memory spikes on mobile
   // Results are sent back via postMessage({ type:'searchResults', results:[...] })
-  // Each result: { cfi, excerpt } where excerpt is surrounding text for display.
-  // ── In-book search ────────────────────────────────────────────────────────
-  window.searchBook = function(query) {
+  window.searchBook = async function(query) {
     if(!book || !query || query.trim().length < 2) {
       rn({ type:'searchResults', results:[], query:query })
       return
@@ -454,38 +515,30 @@ export function buildReaderHtml() {
     rn({ type:'searchStart', query:query })
 
     var q = query.trim().toLowerCase()
-    var searchPromises = []
+    var finalResults = []
 
-    // 1. Iterate through spine items and collect the Promises
-    book.spine.each(function(section) {
-      var sectionPromise = section.load(book.load.bind(book))
-        .then(function() {
-          // find() returns an array of { cfi, excerpt }
-          var found = section.find(q)
-          return found || []
-        })
-        .finally(function() {
-          section.unload()  // free memory after each section
-        })
-      
-      searchPromises.push(sectionPromise)
-    })
-
-    // 2. Wait for ALL sections to finish searching
-    Promise.all(searchPromises)
-      .then(function(resultsArrays) {
-        // resultsArrays is an array of arrays. We need to flatten it.
-        var finalResults = []
-        for(var i = 0; i < resultsArrays.length; i++) {
-          finalResults = finalResults.concat(resultsArrays[i])
+    try {
+      // Process sequentially to prevent memory spikes (OOM crashes)
+      for (var i = 0; i < book.spine.length; i++) {
+        var section = book.spine.get(i);
+        await section.load(book.load.bind(book));
+        
+        var found = section.find(q);
+        if (found) {
+          finalResults = finalResults.concat(found);
         }
         
-        // Cap at 200 results
-        rn({ type:'searchResults', results: finalResults.slice(0, 200), query: query })
-      })
-      .catch(function(err) {
-        rn({ type:'searchResults', results:[], query:query, error:err.message })
-      })
+        section.unload(); // Free memory immediately
+        
+        // Yield to the UI thread for 5ms to prevent the app from freezing
+        await new Promise(function(resolve) { setTimeout(resolve, 5) });
+      }
+      
+      // Cap at 200 results
+      rn({ type:'searchResults', results: finalResults.slice(0, 200), query: query })
+    } catch (err) {
+      rn({ type:'searchResults', results:[], query:query, error:err.message })
+    }
   }
 
   // Jump to a specific search result CFI and highlight it

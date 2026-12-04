@@ -1,15 +1,9 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import * as FileSystem from 'expo-file-system/legacy'
 import { useNavigation }  from '@react-navigation/native'
 import * as api           from '../services/api'
 import { useUIStore }     from '../stores/uiStore'
-import { bookKeys }       from './useBooks'
-import {
-  saveBook, saveEpub, getAllBooks,
-  randomCoverColor, hashEpubFile,
-} from '../utils/bookStore'
+import { downloadStoreBook } from '../services/downloads'
 
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
 export const storeKeys = {
   featured:  ()                            => ['store', 'featured'],
@@ -75,103 +69,13 @@ export function usePurchases() {
   })
 }
 
+// Downloads run in the app-wide manager (services/downloads.js): they keep
+// going if the user leaves the page, report progress, and never double up.
+// Toasts for success / failure / cancel come from the manager.
 export function useGetFreeBook() {
-  const qc       = useQueryClient()
-  const addToast = useUIStore(s => s.addToast)
-
   return useMutation({
-    mutationFn: async ({ slug, epubUrl, title, author, coverUrl }) => {
-      console.log(`\n--- [STORE: DOWNLOAD START] ---`)
-      console.log(`Target: ${title} (${slug})`)
-      
-      if (!epubUrl) throw new Error('No EPUB URL for this book')
-
-      const directDownloadUrl = epubUrl.includes('?') ? `${epubUrl}&source=download` : `${epubUrl}?source=download`
-      console.log(`URL: ${directDownloadUrl}`)
-
-      const slugHash = slug.replace(/\//g, '_').replace(/-/g, '').slice(0, 16)
-      const bookId   = slugHash.padEnd(16, '0')
-      console.log(`Computed Book ID: ${bookId}`)
-
-      const existing = await getAllBooks()
-      if (existing.find(b => b.id === bookId)) {
-        console.log(`Book already exists in library.`)
-        return { bookId, alreadyOwned: true }
-      }
-
-      const tempUri = `${FileSystem.cacheDirectory}${bookId}_temp.epub`
-
-      const dlRes = await FileSystem.downloadAsync(directDownloadUrl, tempUri, {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Referer': 'https://standardebooks.org/',
-          'Accept': 'application/epub+zip,application/octet-stream,*/*'
-        }
-      })
-      
-      console.log(`HTTP Status: ${dlRes.status}`)
-      if (dlRes.status !== 200) {
-        throw new Error(`Download failed: HTTP ${dlRes.status}`)
-      }
-
-      const info = await FileSystem.getInfoAsync(tempUri)
-      console.log(`File Size: ${info.size} bytes`)
-
-      const magicBytes = await FileSystem.readAsStringAsync(tempUri, { 
-        length: 10, 
-        encoding: FileSystem.EncodingType.Base64 
-      })
-      
-      if (!magicBytes.startsWith('UEsDB')) {
-        console.log(`!!! INVALID EPUB DETECTED !!!`)
-        await FileSystem.deleteAsync(tempUri, { idempotent: true })
-        throw new Error('Server returned HTML instead of EPUB.')
-      }
-
-      const permanentUri = await saveEpub(bookId, tempUri)
-
-      try {
-        await FileSystem.deleteAsync(tempUri, { idempotent: true })
-      } catch (e) {}
-
-      console.log(`Saving metadata to AsyncStorage...`)
-      await saveBook({
-        id:         bookId,
-        title,
-        author,
-        coverColor: randomCoverColor(),
-        coverUri:   coverUrl || null,
-        addedAt:    new Date().toISOString(),
-        seSlug:     slug,
-      })
-
-      console.log(`Registering book with backend...`)
-      await api.registerBook(bookId, { title, author }).catch((e) => {
-        console.log(`Backend registration failed: ${e.message}`)
-      })
-
-      try {
-        console.log(`Uploading EPUB to Supabase storage...`)
-        const formData = new FormData()
-        formData.append('epub', { uri: permanentUri, type: 'application/epub+zip', name: `${bookId}.epub` })
-        await api.uploadEpub(bookId, formData)
-        console.log(`Supabase upload complete.`)
-      } catch (e) {
-        console.log(`Supabase upload failed: ${e.message}`)
-      }
-
-      console.log(`--- [STORE: DOWNLOAD SUCCESS] ---\n`)
-      return { bookId, alreadyOwned: false }
-    },
-
-    onSuccess: ({ alreadyOwned, bookId }) => {
-      qc.invalidateQueries({ queryKey: bookKeys.library() })
-      addToast(alreadyOwned ? 'Already in your library' : 'Added to your library!', 'success')
-    },
-    onError: (err) => {
-      console.error(`[STORE ERROR]`, err)
-      addToast(err.message || 'Download failed', 'error')
-    },
+    mutationFn: ({ slug, epubUrl, title, author, coverUrl }) =>
+      downloadStoreBook({ slug, epubUrl, title, author, coverUrl }),
   })
 }
 
@@ -185,8 +89,6 @@ export function useCreateOrder() {
 export function useVerifyAndDownload() {
   const qc       = useQueryClient()
   const addToast = useUIStore(s => s.addToast)
-  const getFreeBook = useGetFreeBook()
-
   return useMutation({
     mutationFn: async ({ paymentData, book }) => {
       console.log(`\n--- [STORE: PAYMENT VERIFICATION START] ---`)
@@ -202,7 +104,8 @@ export function useVerifyAndDownload() {
       })
 
       console.log(`Payment verified. Forwarding to download...`)
-      return getFreeBook.mutateAsync({
+      qc.invalidateQueries({ queryKey: storeKeys.purchases() })
+      return downloadStoreBook({
         slug:     book.id,
         epubUrl:  book.epubUrl,
         title:    book.title,
@@ -211,16 +114,12 @@ export function useVerifyAndDownload() {
       })
     },
 
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: storeKeys.purchases() })
-      qc.invalidateQueries({ queryKey: bookKeys.library() })
-      addToast('Purchase successful! Book added to your library.', 'success')
-    },
     onError: (err) => {
       if (err.message === 'VERIFICATION_FAILED') {
         addToast('Payment verification failed on server', 'error')
-      } else {
-        addToast(err.message || 'Payment succeeded, but download failed.', 'error')
+      } else if (!err.cancelled) {
+        // Paid but the download failed: the purchase is safe in Profile › Purchases
+        addToast('Payment received — download again from Profile › Purchases.', 'info')
       }
     },
   })

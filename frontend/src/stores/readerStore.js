@@ -1,6 +1,10 @@
 import { create } from 'zustand'
+import { persist, createJSONStorage } from 'zustand/middleware'
+import AsyncStorage from '@react-native-async-storage/async-storage'
 
-export const useReaderStore = create((set, get) => ({
+// Only the reading preferences (theme, font size) are persisted; everything
+// else is per-session reader state.
+export const useReaderStore = create(persist((set, get) => ({
   bookId:       null,
   bookTitle:    '',
   bookAuthor:   '',
@@ -47,4 +51,8 @@ export const useReaderStore = create((set, get) => ({
     selection:    { text: '', cfi: null },
     showControls: false,
   }),
+}), {
+  name: 'folio_reader_prefs',
+  storage: createJSONStorage(() => AsyncStorage),
+  partialize: (s) => ({ theme: s.theme, fontSize: s.fontSize }),
 }))

@@ -1,12 +1,16 @@
 import axios from 'axios'
+import { PREVIEW, previewAdapter } from '../dev/preview'
 
 // Point to your backend — change IP for your local network or production URL
 const BASE_URL = __DEV__
   ? 'http://192.168.0.183:3001/api'        // local dev
   : 'https://folio-backend-rxi4.onrender.com/api'  // production
 
-const client = axios.create({ baseURL: BASE_URL, timeout: 30000 })
-console.log(`✅ API client configured for ${BASE_URL}`)
+// 70s: Render's free tier can take ~50s to wake from a cold start
+const client = axios.create({ baseURL: BASE_URL, timeout: 70000 })
+// Dev-only web UI preview (?preview=1) answers from sample data
+if (PREVIEW) client.defaults.adapter = previewAdapter
+//console.log(`✅ API client configured for ${BASE_URL}`)
 
 // Clerk token getter — set by TokenBridge in App.jsx after Clerk loads
 // Using a module-level variable avoids hook rules violations in axios interceptor
@@ -37,6 +41,7 @@ export const getMe    = ()     => client.get('/users/me')
 
 // ── Books ─────────────────────────────────────────────────────────────────────
 export const registerBook = (bookId, meta) => client.post('/books', { bookId, ...meta })
+export const deleteBook   = (bookId)       => client.delete(`/books/${bookId}`)
 
 // ── Progress ──────────────────────────────────────────────────────────────────
 export const getProgress  = (bookId)       => client.get(`/books/${bookId}/progress`)
